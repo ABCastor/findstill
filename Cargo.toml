@@ -1,0 +1,49 @@
+[package]
+name = "findstill"
+version = "1.0.0"
+edition = "2024"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[profile.dev]
+debug = 0
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bytemuck = "1"
+candle-core = "0.9"
+candle-nn = "0.9"
+chrono = "0.4"
+clap = {version="4", features=["derive","env"]}
+half = "2"
+image = {version="0.25", default-features=false, features=["jpeg","png","webp","tiff","gif","bmp"]}
+include_dir = "0.7"
+lru = "0.16"
+memmap2 = "0.9"
+plist = "1"
+rayon = "1"
+libc = "0.2"
+reqwest = {version="0.12", features=["blocking","json"]}
+rusqlite = {version="0.37", features=["bundled"]}
+safetensors = "0.6"
+serde = {version="1", features=["derive"]}
+serde_json = {version="1",features=["float_roundtrip"]}
+tempfile = "3"
+tokenizers = {version="0.22",default-features=false,features=["onig"]}
+tokio = {version="1",features=["full"]}
+unicode-normalization = "0.1"
+wait-timeout = "0.2"
+uuid = {version="1",features=["v4"]}
+fs2 = "0.4"
+sha2 = "0.10"
+[target.'cfg(all(target_os="macos",target_arch="aarch64"))'.dependencies]
+candle-core = {version="0.9",features=["metal"]}
+candle-nn = {version="0.9",features=["metal"]}
+[dev-dependencies]
+tower = {version="0.5",features=["util"]}

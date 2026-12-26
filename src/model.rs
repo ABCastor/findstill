@@ -1,0 +1,388 @@
+use anyhow::{Context, Result, ensure};
+use candle_core::{DType, Device, Module, Tensor};
+use candle_nn::{LayerNorm, Linear, VarBuilder, layer_norm, linear};
+use lru::LruCache;
+use memmap2::Mmap;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+use tokenizers::Tokenizer;
+pub const MODEL: &str = "google/siglip2-base-patch16-224";
+pub const REV: &str = "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2";
+const W: usize = 768;
+pub fn cache(download: bool) -> Result<PathBuf> {
+    let root = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap().join(".cache/huggingface/hub"));
+    let dir = root
+        .join("models--google--siglip2-base-patch16-224/snapshots")
+        .join(REV);
+    for name in ["config.json", "model.safetensors", "tokenizer.json"] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            let offline = std::env::var("HF_HUB_OFFLINE")
+                .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+            ensure!(
+                download && !offline,
+                "Pinned model missing in cache. Run prepare-model online."
+            );
+            std::fs::create_dir_all(&dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+            reqwest::blocking::Client::builder()
+                .https_only(true)
+                .build()?
+                .get(format!(
+                    "https://huggingface.co/{MODEL}/resolve/{REV}/{name}"
+                ))
+                .send()?
+                .error_for_status()?
+                .copy_to(&mut tmp)?;
+            tmp.persist(path)?;
+        }
+    }
+    let cfg: serde_json::Value = serde_json::from_reader(File::open(dir.join("config.json"))?)?;
+    ensure!(
+        cfg["text_config"]["vocab_size"] == 256000,
+        "Unexpected model configuration"
+    );
+    Ok(dir)
+}
+pub fn device_name() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::var("MEDIA_SEARCH_DEVICE").as_deref() != Ok("cpu") {
+        return "metal";
+    }
+    "cpu"
+}
+fn device() -> Result<Device> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::var("MEDIA_SEARCH_DEVICE").as_deref() != Ok("cpu") {
+        return Ok(Device::new_metal(0)?);
+    }
+    Ok(Device::Cpu)
+}
+struct Mlp(Linear, Linear);
+impl Mlp {
+    fn load(v: VarBuilder) -> Result<Self> {
+        Ok(Self(
+            linear(W, 3072, v.pp("fc1"))?,
+            linear(3072, W, v.pp("fc2"))?,
+        ))
+    }
+    fn run(&self, x: &Tensor) -> Result<Tensor> {
+        Ok(self.1.forward(&self.0.forward(x)?.gelu()?)?)
+    }
+}
+fn attention(q: Tensor, k: Tensor, v: Tensor, out: &Linear) -> Result<Tensor> {
+    let (b, n, _) = q.dims3()?;
+    let heads = |x: Tensor| x.reshape((b, (), 12, 64))?.transpose(1, 2)?.contiguous();
+    let s = (heads(q)?.matmul(&heads(k)?.t()?)? * 0.125)?;
+    let a = candle_nn::ops::softmax_last_dim(&s)?
+        .matmul(&heads(v)?)?
+        .transpose(1, 2)?
+        .contiguous()?
+        .reshape((b, n, W))?;
+    Ok(out.forward(&a)?)
+}
+struct Block {
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    out: Linear,
+    n1: LayerNorm,
+    n2: LayerNorm,
+    mlp: Mlp,
+}
+impl Block {
+    fn load(v: VarBuilder) -> Result<Self> {
+        let proj = |key: &str| linear(W, W, v.pp("self_attn").pp(key));
+        Ok(Self {
+            q: proj("q_proj")?,
+            k: proj("k_proj")?,
+            v: proj("v_proj")?,
+            out: proj("out_proj")?,
+            n1: layer_norm(W, 1e-6, v.pp("layer_norm1"))?,
+            n2: layer_norm(W, 1e-6, v.pp("layer_norm2"))?,
+            mlp: Mlp::load(v.pp("mlp"))?,
+        })
+    }
+    fn run(&self, x: Tensor) -> Result<Tensor> {
+        let a = self.n1.forward(&x)?;
+        let y = (x + attention(
+            self.q.forward(&a)?,
+            self.k.forward(&a)?,
+            self.v.forward(&a)?,
+            &self.out,
+        )?)?;
+        Ok((&y + self.mlp.run(&self.n2.forward(&y)?)?)?)
+    }
+}
+struct Tower {
+    pos: Tensor,
+    layers: Vec<Block>,
+    norm: LayerNorm,
+}
+impl Tower {
+    fn load(v: VarBuilder, text: bool) -> Result<Self> {
+        Ok(Self {
+            pos: v.get(
+                (if text { 64 } else { 196 }, W),
+                "embeddings.position_embedding.weight",
+            )?,
+            layers: (0..12)
+                .map(|i| Block::load(v.pp(format!("encoder.layers.{i}"))))
+                .collect::<Result<_>>()?,
+            norm: layer_norm(
+                W,
+                1e-6,
+                v.pp(if text {
+                    "final_layer_norm"
+                } else {
+                    "post_layernorm"
+                }),
+            )?,
+        })
+    }
+    fn run(&self, x: Tensor) -> Result<Tensor> {
+        let mut y = x.broadcast_add(&self.pos)?;
+        for l in &self.layers {
+            y = l.run(y)?
+        }
+        Ok(self.norm.forward(&y)?)
+    }
+}
+pub fn normalize(mut v: Vec<f32>) -> Vec<f32> {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    for x in &mut v {
+        *x /= n
+    }
+    v
+}
+pub struct Text {
+    tower: Tower,
+    head: Linear,
+    tok: Tokenizer,
+    map: Mmap,
+    offset: usize,
+}
+impl Text {
+    pub fn load() -> Result<Self> {
+        let dir = cache(false)?;
+        let d = device()?;
+        let path = dir.join("model.safetensors");
+        // Cache files are immutable by revision. Downloads are installed by atomic rename.
+        let map = unsafe { Mmap::map(&File::open(&path)?)? };
+        let st = safetensors::SafeTensors::deserialize(&map)?;
+        let table = st.tensor("text_model.embeddings.token_embedding.weight")?;
+        ensure!(table.shape() == [256000, W] && table.dtype() == safetensors::Dtype::F32);
+        let offset = table.data().as_ptr() as usize - map.as_ptr() as usize;
+        let v = unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, &d)? }
+            .pp("text_model");
+        let mut tok = Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|_| anyhow::anyhow!("Invalid tokenizer"))?;
+        tok.with_padding(None);
+        tok.with_truncation(None)
+            .map_err(|_| anyhow::anyhow!("Invalid truncation"))?;
+        Ok(Self {
+            tower: Tower::load(v.clone(), true)?,
+            head: linear(W, W, v.pp("head"))?,
+            tok,
+            map,
+            offset,
+        })
+    }
+    pub fn ids(&self, q: &str) -> Result<Vec<u32>> {
+        let mut ids = self
+            .tok
+            .encode(q, false)
+            .map_err(|_| anyhow::anyhow!("Tokenization failed"))?
+            .get_ids()
+            .to_vec();
+        ids.truncate(63);
+        ids.push(1);
+        ids.resize(64, 0);
+        Ok(ids)
+    }
+    pub fn encode(&self, q: &str) -> Result<Vec<f32>> {
+        let mut rows = Vec::with_capacity(64 * W);
+        for id in self.ids(q)? {
+            ensure!(id < 256000);
+            let p = self.offset + id as usize * W * 4;
+            rows.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&self.map[p..p + W * 4]))
+        }
+        let x = Tensor::from_vec(rows, (1, 64, W), self.tower.pos.device())?;
+        let last = self.tower.run(x)?.narrow(1, 63, 1)?.reshape((1, W))?;
+        Ok(normalize(
+            self.head.forward(&last)?.flatten_all()?.to_vec1()?,
+        ))
+    }
+}
+pub struct Vision {
+    tower: Tower,
+    patch: Linear,
+    probe: Tensor,
+    proj: Vec<Linear>,
+    out: Linear,
+    norm: LayerNorm,
+    mlp: Mlp,
+}
+impl Vision {
+    pub fn load(download: bool) -> Result<Self> {
+        let path = cache(download)?.join("model.safetensors");
+        let d = device()?;
+        let v = unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, &d)? }
+            .pp("vision_model");
+        let h = v.pp("head");
+        let a = h.pp("attention");
+        let w = a.get((3 * W, W), "in_proj_weight")?;
+        let b = a.get(3 * W, "in_proj_bias")?;
+        let mut proj = vec![];
+        for i in 0..3 {
+            proj.push(Linear::new(
+                w.narrow(0, i * W, W)?.contiguous()?,
+                Some(b.narrow(0, i * W, W)?.contiguous()?),
+            ))
+        }
+        let p = v.pp("embeddings.patch_embedding");
+        Ok(Self {
+            tower: Tower::load(v, false)?,
+            patch: Linear::new(
+                p.get((W, 3, 16, 16), "weight")?.reshape((W, W))?,
+                Some(p.get(W, "bias")?),
+            ),
+            probe: h.get((1, 1, W), "probe")?,
+            proj,
+            out: linear(W, W, a.pp("out_proj"))?,
+            norm: layer_norm(W, 1e-6, h.pp("layernorm"))?,
+            mlp: Mlp::load(h.pp("mlp"))?,
+        })
+    }
+    pub fn images(&self, images: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let b = images.len();
+        let x = Tensor::from_vec(images.concat(), (b, 196, W), self.probe.device())?;
+        let y = self.tower.run(self.patch.forward(&x)?)?;
+        let q = self.proj[0].forward(&self.probe)?.repeat((b, 1, 1))?;
+        let z = attention(
+            q,
+            self.proj[1].forward(&y)?,
+            self.proj[2].forward(&y)?,
+            &self.out,
+        )?;
+        let pooled = (&z + self.mlp.run(&self.norm.forward(&z)?)?)?;
+        Ok(pooled
+            .reshape((b, W))?
+            .to_vec2()?
+            .into_iter()
+            .map(normalize)
+            .collect())
+    }
+}
+pub fn decode(path: &Path) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+pub fn pixels(path: &Path) -> Result<Vec<f32>> {
+    let source = decode(path)?.to_rgb8();
+    let horizontal = image::imageops::resize(
+        &source,
+        224,
+        source.height(),
+        image::imageops::FilterType::Triangle,
+    );
+    let im = image::imageops::resize(&horizontal, 224, 224, image::imageops::FilterType::Triangle);
+    let mut v = vec![0.; 196 * W];
+    for (x, y, p) in im.enumerate_pixels() {
+        let (x, y) = (x as usize, y as usize);
+        for c in 0..3 {
+            v[(y / 16 * 14 + x / 16) * W + c * 256 + y % 16 * 16 + x % 16] =
+                p[c] as f32 / 127.5 - 1.
+        }
+    }
+    Ok(v)
+}
+pub struct QueryModel {
+    model: Option<Text>,
+    cache: LruCache<String, Vec<f32>>,
+    last: Instant,
+}
+impl Default for QueryModel {
+    fn default() -> Self {
+        Self {
+            model: None,
+            cache: LruCache::new(256.try_into().unwrap()),
+            last: Instant::now(),
+        }
+    }
+}
+impl QueryModel {
+    pub fn loaded(&self) -> bool {
+        self.model.is_some()
+    }
+    pub fn unload(&mut self, seconds: u64) {
+        if self.last.elapsed().as_secs() >= seconds {
+            self.model = None
+        }
+    }
+    pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
+        if let Some(v) = self.cache.get(q) {
+            self.last = Instant::now();
+            return Ok(v.clone());
+        }
+        if self.model.is_none() {
+            self.model = Some(Text::load()?)
+        }
+        let result = self.model.as_ref().context("missing model")?.encode(q);
+        self.last = Instant::now();
+        let v = result?;
+        self.cache.put(q.to_owned(), v.clone());
+        Ok(v)
+    }
+}
+pub fn parity(path: &Path) -> Result<serde_json::Value> {
+    let j: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
+    let cosine = |v: Vec<f32>, target: &serde_json::Value| -> Result<f32> {
+        let other: Vec<f32> = serde_json::from_value(target.clone())?;
+        ensure!(v.len() == 768 && other.len() == 768);
+        Ok(v.iter().zip(normalize(other)).map(|(x, y)| x * y).sum())
+    };
+    let mut t = QueryModel::default();
+    let mut scores = vec![];
+    for (q, refv) in j["text_vectors"].as_object().context("vectors")? {
+        let vector = t.query(q)?;
+        ensure!(
+            serde_json::json!(t.model.as_ref().unwrap().ids(q)?) == j["full_tokens"][q],
+            "token mismatch"
+        );
+        scores.push(cosine(vector, refv)?)
+    }
+    let repeated = j["text_vectors"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .context("empty reference")?;
+    let start = Instant::now();
+    for _ in 0..1000 {
+        std::hint::black_box(t.query(repeated)?);
+    }
+    let cached_ns = start.elapsed().as_nanos() / 1000;
+    drop(t);
+    let v = Vision::load(false)?;
+    let img = pixels(&path.with_file_name("synth_ref.png"))?;
+    let image = cosine(v.images(&[img])?.remove(0), &j["image_vector"])?;
+    ensure!(
+        scores.len() == 5 && scores.iter().all(|s| *s >= 0.999) && image >= 0.999,
+        "cosines {scores:?}, {image}"
+    );
+    Ok(
+        serde_json::json!({"text":scores,"image":image,"tokens_match":true,"cached_embedding_mean_ns":cached_ns}),
+    )
+}

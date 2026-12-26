@@ -1,0 +1,59 @@
+{
+  "name": "findstill",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Fast local Apple Photos search by picture, speech, and on-screen video text, with a web gallery, JSON CLI, and MCP server.",
+  "license": "Apache-2.0",
+  "author": "Anneo22",
+  "homepage": "https://github.com/Anneo22/findstill",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Anneo22/findstill.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Anneo22/findstill/issues"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "keywords": [
+    "apple-photos",
+    "photos",
+    "semantic-search",
+    "siglip2",
+    "video-search",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "macos",
+    "local-first",
+    "cli",
+    "rust"
+  ],
+  "mcpName": "io.github.Anneo22/findstill",
+  "bin": {
+    "findstill": "bin/findstill.js",
+    "findstill-mcp": "bin/findstill-mcp.js",
+    "media-search": "bin/findstill.js"
+  },
+  "files": [
+    "bin/",
+    "native-bin/",
+    "native/findstill-apple.swift",
+    "agent-skill/",
+    "claude-plugin/",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "check:server-json": "node scripts/check-server-json.mjs",
+    "check:ui": "node scripts/check-ui-buttons.mjs"
+  }
+}

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Findstill results</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --ink: light-dark(#14130F, #EBE8E1);
+    --quiet: light-dark(#524E44, #ABA69C);
+    --rule: light-dark(#E0DBD0, #322F2A);
+    --ground: light-dark(#ECE8DE, #1E1D19);
+    --accent: light-dark(#006770, #48A2AA);
+    --human: light-dark(#C4552A, #DC693C);
+    --error: light-dark(#A62B20, #F08A7B);
+  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 6px 0 10px; background: transparent; color: var(--color-text-primary, var(--ink));
+         font: 13px/1.4 var(--font-sans, system-ui, -apple-system, sans-serif); }
+  header { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin: 0 2px 10px; font-variant-numeric: tabular-nums; }
+  #summary { color: var(--color-text-secondary, var(--quiet)); font-size: 12.5px; }
+  #status { color: var(--accent); min-height: 1.4em; text-align: right; font-size: 12.5px; font-weight: 500; }
+  #status.error { color: var(--error); }
+  ol { display: grid; grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); gap: 10px; margin: 0; padding: 0; list-style: none; }
+  button { all: unset; display: block; width: 100%; cursor: pointer; border-radius: 10px; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .frame { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 10px; background: var(--ground); border: 1px solid var(--rule); }
+  .frame img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 180ms ease-out; }
+  button:hover .frame img { transform: scale(1.03); }
+  .badge { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: #FAF9F4; background: rgb(20 19 15 / 0.78); max-width: calc(100% - 12px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge.kind-said { background: rgb(196 85 42 / 0.9); }
+  .badge.kind-on_screen { background: rgb(0 103 112 / 0.9); }
+  .missing { display: grid; place-items: center; height: 100%; color: var(--quiet); font-size: 12px; padding: 8px; text-align: center; }
+  .caption { margin-top: 5px; color: var(--color-text-primary, var(--ink)); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { color: var(--color-text-secondary, var(--quiet)); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty { color: var(--quiet); padding: 14px 2px; }
+  @media (prefers-reduced-motion: reduce) { .frame img { transition: none; } }
+</style>
+</head>
+<body>
+<header><span id="summary">Waiting for results…</span><span id="status" aria-live="polite"></span></header>
+<ol id="grid"></ol>
+<script>
+"use strict";
+const grid = document.getElementById("grid");
+const summary = document.getElementById("summary");
+const status = document.getElementById("status");
+const pending = new Map();
+let nextId = 1;
+let initialized = false;
+
+function send(message) { window.parent.postMessage(message, "*"); }
+function request(method, params) {
+  const id = nextId++;
+  send({ jsonrpc: "2.0", id, method, params });
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+function callTool(name, args) {
+  return request("tools/call", { name, arguments: args }).then((result) => {
+    if (result && result.isError) throw new Error((result.content || []).map((c) => c.text).join(" ") || "Tool failed");
+    return result;
+  });
+}
+function say(text, isError) { status.textContent = text; status.classList.toggle("error", Boolean(isError)); }
+function applyTheme(context) {
+  const theme = context && context.theme;
+  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+}
+function caption(row) {
+  return [row.date ? row.date.slice(0, 10) : "", row.place].filter(Boolean).join(" · ") || row.filename || "";
+}
+
+const KIND = { seen: "Seen", said: "Said", on_screen: "On screen" };
+function momentLabel(moment) {
+  return moment ? `${moment.time_label} · ${KIND[moment.kind] || moment.kind}` : "";
+}
+
+function render(result) {
+  const data = result && result.structuredContent;
+  grid.replaceChildren();
+  if (!data || !Array.isArray(data.results)) { summary.textContent = "No gallery data in this result."; return; }
+  if (!data.results.length) { summary.textContent = ""; grid.innerHTML = '<li class="empty">No photos match.</li>'; return; }
+  const ms = Number.isFinite(data.elapsed_ms) ? ` · ${Math.round(data.elapsed_ms)} ms` : "";
+  summary.textContent = `Top ${data.results.length} of ${Number(data.total).toLocaleString()}${ms} · click to open in Photos`;
+  const images = new Map();
+  const frames = {};
+  data.results.forEach((row, index) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    const moment = row.moment;
+    button.title = [caption(row), row.filename || "", moment ? momentLabel(moment) : "", moment && moment.snippet ? `“${moment.snippet}”` : ""].filter(Boolean).join("\n");
+    button.setAttribute("aria-label", `Open match ${index + 1} in Apple Photos: ${caption(row)}`);
+    const frame = document.createElement("div");
+    frame.className = "frame";
+    const img = document.createElement("img");
+    img.alt = "";
+    img.hidden = true;
+    frame.append(img);
+    if (row.media_type === "video") {
+      const badge = document.createElement("span");
+      badge.className = `badge${moment && moment.kind ? ` kind-${moment.kind}` : ""}`;
+      badge.textContent = moment ? momentLabel(moment) : "Video";
+      frame.append(badge);
+    }
+    const text = document.createElement("div");
+    text.className = "caption";
+    text.textContent = moment && moment.snippet ? `“${moment.snippet}”` : (row.place || (row.date ? row.date.slice(0, 10) : row.filename || ""));
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = moment && moment.snippet ? caption(row) : (row.place && row.date ? row.date.slice(0, 10) : (row.filename || ""));
+    button.append(frame, text, sub);
+    button.addEventListener("click", () => openPhoto(row));
+    item.append(button);
+    grid.append(item);
+    images.set(row.uuid, { img, frame });
+    if (moment && moment.frame_id) frames[row.uuid] = moment.frame_id;
+  });
+  callTool("photo_thumbnails", { uuids: [...images.keys()], frames }).then((reply) => {
+    const thumbnails = (reply.structuredContent || {}).thumbnails || {};
+    for (const [uuid, { img, frame }] of images) {
+      if (thumbnails[uuid]) { img.src = thumbnails[uuid]; img.hidden = false; }
+      else frame.insertAdjacentHTML("afterbegin", '<div class="missing">Preview unavailable</div>');
+    }
+  }).catch((error) => say(`Previews unavailable: ${error.message}`, true));
+}
+
+function openPhoto(row) {
+  say("Opening in Photos…");
+  const args = row.moment ? { uuid: row.uuid, time: row.moment.time } : { uuid: row.uuid };
+  callTool("open_in_photos", args)
+    .then(() => say(row.moment ? `Opened · scrub to ${row.moment.time_label}` : `Opened in Photos`))
+    .catch((error) => say(error.message, true));
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window.parent) return;
+  const message = event.data;
+  if (!message || message.jsonrpc !== "2.0") return;
+  if (message.id !== undefined && pending.has(message.id) && !message.method) {
+    const { resolve, reject } = pending.get(message.id);
+    pending.delete(message.id);
+    message.error ? reject(new Error(message.error.message || "Host error")) : resolve(message.result);
+    return;
+  }
+  if (message.method === "ui/notifications/tool-result") { render(message.params); return; }
+  if (message.method === "ui/notifications/host-context-changed") { applyTheme(message.params); return; }
+  if (message.method === "ui/notifications/tool-cancelled") { summary.textContent = "Search cancelled."; return; }
+  if (message.method === "ui/resource-teardown" && message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, result: {} });
+});
+
+new ResizeObserver(() => {
+  if (initialized) send({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight } });
+}).observe(document.body);
+
+request("ui/initialize", {
+  protocolVersion: "2026-01-26",
+  appInfo: { name: "findstill-gallery", version: "1.0.0" },
+  appCapabilities: { availableDisplayModes: ["inline"] }
+}).then((result) => {
+  initialized = true;
+  applyTheme(result && result.hostContext);
+  send({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+}).catch(() => { summary.textContent = "This host could not start the gallery."; });
+</script>
+</body>
+</html>

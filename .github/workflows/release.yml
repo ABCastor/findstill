@@ -1,0 +1,71 @@
+# A tag v<version> matching package.json, Cargo.toml, and server.json builds the Apple Silicon
+# binaries, publishes to npm with provenance (npm Trusted Publishing, no token), and publishes
+# to the official MCP Registry via GitHub OIDC.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify tag matches package.json, Cargo.toml, and server.json
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          v="${tag#v}"
+          test "$(node -p 'require("./package.json").version')" = "$v"
+          test "$(node -p 'require("./server.json").version')" = "$v"
+          node scripts/check-server-json.mjs
+
+      - name: Build native Apple Silicon binaries
+        run: |
+          python3 -c 'import re, subprocess; out = subprocess.check_output(["swiftc", "--version"], text=True); m = re.search(r"version (\d+)\.(\d+)", out); assert m and (int(m.group(1)), int(m.group(2))) >= (6, 2), f"Need Swift >= 6.2, got: {out}"'
+          cargo test
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p native-bin
+          cp target/aarch64-apple-darwin/release/findstill native-bin/findstill
+          swiftc -O -target arm64-apple-macosx14.0 native/findstill-apple.swift -o native-bin/findstill-apple \
+            -framework AVFoundation -framework CoreGraphics -framework Foundation \
+            -framework ImageIO -framework NaturalLanguage -framework Photos \
+            -framework Speech -framework UniformTypeIdentifiers -framework Vision
+          chmod 0755 native-bin/findstill native-bin/findstill-apple
+          ./native-bin/findstill-apple locales
+
+      - name: Publish to npm
+        run: |
+          v="$(node -p 'require("./package.json").version')"
+          if npm view "findstill@$v" version >/dev/null 2>&1; then
+            echo "npm already has findstill@$v"
+          else
+            npm publish --provenance --access public
+          fi
+
+      - name: Publish to MCP Registry
+        run: |
+          v="$(node -p 'require("./package.json").version')"
+          for i in $(seq 1 30); do npm view "findstill@$v" version >/dev/null 2>&1 && break; sleep 20; done
+          curl -fsSL -o mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.44/mcp-publisher_darwin_arm64.tar.gz"
+          echo "2379a77b316d96e36397029be6f287eec3938a491450ba6ad0c8e7757945da55  mcp-publisher.tar.gz" | shasum -a 256 -c -
+          tar xzf mcp-publisher.tar.gz mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

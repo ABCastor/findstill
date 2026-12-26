@@ -1,0 +1,386 @@
+mod cli;
+mod fetch;
+mod indexer;
+mod install;
+mod mcp;
+mod model;
+mod photos;
+mod server;
+mod store;
+mod thumbnails;
+mod video;
+mod video_store;
+fn main() {
+    if let Err(e) = cli::run() {
+        eprintln!(
+            "Findstill: {}",
+            e.to_string().lines().next().unwrap_or("Operation failed")
+        );
+        std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use rusqlite::{Connection, params};
+    use serde_json::{Value, json};
+    use std::{collections::HashSet, fs, path::Path};
+    use tower::ServiceExt;
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+    fn vector(i: usize) -> Vec<f32> {
+        let mut v = vec![0.; 768];
+        v[i] = 1.;
+        v
+    }
+    fn insert(d: &Connection, id: &str, kind: &str, i: usize) -> Result<()> {
+        let a = json!({"uuid":id,"media_type":kind,"filename":"synthetic","date":"2026-01-01","persons":["Test"],"place":"Café","duration":8,"path":"private"});
+        d.execute(
+            "INSERT INTO assets VALUES(?,?,NULL,?,NULL,'test')",
+            params![
+                id,
+                a.to_string(),
+                bytemuck::cast_slice::<f32, u8>(&vector(i))
+            ],
+        )?;
+        Ok(())
+    }
+    fn fixture(h: &Path) -> Result<()> {
+        let d = indexer::writer(h, false)?;
+        insert(&d, ID, "video", 1)?;
+        insert(&d, OTHER, "image", 0)?;
+        let v = indexer::writer(h, true)?;
+        v.execute(
+            "INSERT INTO videos(uuid,status,language,duration) VALUES(?,'done','en-US',8)",
+            [ID],
+        )?;
+        v.execute(
+            "INSERT INTO frames(uuid,t,embedding,thumb) VALUES(?,2,?,'one.jpg')",
+            params![ID, bytemuck::cast_slice::<f32, u8>(&vector(1))],
+        )?;
+        for (t, kind, text) in [
+            (4, "said", "At the café, beach day"),
+            (2, "on_screen", "Welcome"),
+        ] {
+            v.execute(
+                "INSERT INTO texts(uuid,kind,start,end,text,frame_id) VALUES(?,?,?,?,?,1)",
+                params![ID, kind, t, t + 1, text],
+            )?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn normalize_dedupe_language() {
+        assert_eq!(model::normalize(vec![3., 4.]), vec![0.6, 0.8]);
+        assert_eq!(
+            video::dedupe(&[vector(0), vector(0), vector(1), vector(0)], 0.95),
+            vec![0, 2, 3]
+        );
+        let candidates = json!([{"locale":"it-IT","segments":[{}],"words":8,"mean_confidence":0.99,"language":{"dominant":"en"}},{"locale":"en-US","words":4,"segments":[{}],"language":{"dominant":"en","hypotheses":{"en":0.98}}}]);
+        assert_eq!(
+            video::choose(store::array(&candidates)).unwrap()["locale"],
+            "en-US"
+        );
+        assert!(video::choose(&store::array(&candidates)[..1]).is_none());
+    }
+    #[test]
+    fn fusion_fts_wal_and_transcript() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let h = tmp.path();
+        fixture(h)?;
+        let mut s = store::Store::new(h.to_owned());
+        let res = s.search(&json!({"q":"cafe beach"}), Some(&vector(0)))?;
+        let first = &res["results"][0];
+        assert_eq!(first["uuid"], ID);
+        assert_eq!(first["moment"]["kind"], "said");
+        assert_eq!(first["moments"][1]["kind"], "seen");
+        assert!(first.get("path").is_none());
+        assert_eq!(first["thumbnail_url"], format!("/api/assets/{ID}/frames/1"));
+        let a = s.asset(ID)?;
+        let t = video_store::transcript(s.video()?, &a)?;
+        assert_eq!(t["segments"][0]["time_label"], "0:02");
+        assert_eq!(t["segments"][1]["text"], "At the café, beach day");
+        let v = indexer::writer(h, true)?;
+        v.execute(
+            "INSERT INTO frames(uuid,t,embedding,thumb) VALUES(?,6,?,'two.jpg')",
+            params![ID, bytemuck::cast_slice::<f32, u8>(&vector(2))],
+        )?;
+        assert_eq!(
+            s.search(&json!({}), Some(&vector(2)))?["results"][0]["moment"]["time"],
+            6.0
+        );
+        let d = indexer::writer(h, false)?;
+        d.execute("DELETE FROM assets WHERE uuid=?", [OTHER])?;
+        assert_eq!(s.search(&json!({}), None)?["total"], 1);
+        Ok(())
+    }
+    #[test]
+    fn resume_prune_and_pause() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let h = tmp.path();
+        fixture(h)?;
+        let mut d = indexer::writer(h, true)?;
+        let a = store::Store::new(h.to_owned()).asset(ID)?;
+        let fp = video::fingerprint(&a, &video::options(&json!({})));
+        d.execute("UPDATE videos SET fingerprint=?", [&fp])?;
+        assert!(!video::pending(&d, &a, &fp, false)?);
+        d.execute("UPDATE videos SET status='failed',attempts=3", [])?;
+        assert!(!video::pending(&d, &a, &fp, false)?);
+        assert!(video::pending(&d, &a, &fp, true)?);
+        install::update(h, json!({"video_min_free_gb":1e12}))?;
+        assert_eq!(video::index(h, None, &[], true)?["paused"], "low disk");
+        video::prune(&mut d, h, &HashSet::new())?;
+        assert!(video_store::hits(&d, "welcome")?.is_empty());
+        for table in ["frames", "texts", "videos"] {
+            assert_eq!(
+                d.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, usize>(0))?,
+                0
+            )
+        }
+        Ok(())
+    }
+    #[test]
+    fn synthetic_photos() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let h = tmp.path();
+        fs::create_dir(h.join("database"))?;
+        let d = Connection::open(h.join("database/Photos.sqlite"))?;
+        d.execute_batch("CREATE TABLE ZASSET(Z_PK,ZUUID,ZFILENAME,ZDATECREATED,ZMODIFICATIONDATE,ZKIND,ZDURATION,ZHIDDEN,ZTRASHEDSTATE);
+        CREATE TABLE ZADDITIONALASSETATTRIBUTES(ZASSET,ZORIGINALFILENAME,ZORIGINALFILESIZE,ZREVERSELOCATIONDATA);
+        CREATE TABLE ZDETECTEDFACE(ZASSETFORFACE,ZPERSONFORFACE);CREATE TABLE ZPERSON(Z_PK,ZFULLNAME,ZDISPLAYNAME);
+        INSERT INTO ZPERSON VALUES(1,'Test Name','Test');INSERT INTO ZDETECTEDFACE VALUES(1,1);
+        INSERT INTO ZASSET VALUES(2,'hidden','test',0,0,0,0,1,0),(3,'trash','test',0,0,0,0,0,1);")?;
+        d.execute(
+            "INSERT INTO ZASSET VALUES(1,?,'test',0,NULL,1,12,0,0)",
+            [ID],
+        )?;
+        let mut blob = vec![];
+        plist::to_writer_binary(
+            &mut blob,
+            &json!({"$objects":[{"placeType":4,"name":"City"},{"placeType":1,"name":"Country"}]}),
+        )?;
+        d.execute(
+            "INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES(1,'synthetic',100,?)",
+            [blob],
+        )?;
+        let dir = h.join("resources/derivatives/0");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(format!("{ID}_1.jpg")), [0])?;
+        fs::write(dir.join(format!("{ID}_2.jpg")), [0, 1])?;
+        let v = photos::scan(h)?;
+        assert_eq!(v["excluded"], 2);
+        let a = &v["assets"][0];
+        assert_eq!(a["place"], "City, Country");
+        assert_eq!(a["persons"][0], "Test Name");
+        assert!(store::strv(a, "path").ends_with("_2.jpg"));
+        assert_eq!(a["date"], "2001-01-01T00:00:00+00:00");
+        let mut db = indexer::writer(h, false)?;
+        assert_eq!(
+            indexer::synchronize(&mut db, store::array(&v["assets"]))?.len(),
+            1
+        );
+        db.execute(
+            "UPDATE assets SET embedding=?",
+            [bytemuck::cast_slice::<f32, u8>(&vector(0))],
+        )?;
+        assert!(indexer::synchronize(&mut db, store::array(&v["assets"]))?.is_empty());
+        indexer::synchronize(&mut db, &[])?;
+        assert_eq!(store::Store::new(h.to_owned()).status()?["indexed"], 0);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn security_and_http_transcript() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        fixture(t.path())?;
+        let app = server::router(t.path().into(), 300);
+        for (method, path, host, key, val, status) in [
+            ("GET", "/api/status", "testserver", "accept", "*/*", 400),
+            (
+                "GET",
+                "/api/status",
+                "127.0.0.1",
+                "origin",
+                "http://other",
+                403,
+            ),
+            (
+                "GET",
+                "/api/search",
+                "127.0.0.1",
+                "sec-fetch-site",
+                "cross-site",
+                403,
+            ),
+            (
+                "POST",
+                "/api/assets/invalid/open",
+                "127.0.0.1",
+                "accept",
+                "*/*",
+                403,
+            ),
+            (
+                "GET",
+                "/api/search?date_from=bad",
+                "127.0.0.1",
+                "accept",
+                "*/*",
+                422,
+            ),
+            (
+                "GET",
+                &format!("/api/assets/{ID}/frames/notanumber"),
+                "127.0.0.1",
+                "accept",
+                "*/*",
+                404,
+            ),
+            ("GET", "/", "127.0.0.1", "accept", "*/*", 200),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("host", host)
+                        .header(key, val)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(r.status(), status);
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(r.headers()["referrer-policy"], "no-referrer");
+            assert!(
+                r.headers()["content-security-policy"]
+                    .to_str()?
+                    .contains("frame-ancestors 'none'")
+            );
+        }
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/assets/{ID}/transcript"))
+                    .header("host", "127.0.0.1")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let v: Value = serde_json::from_slice(&to_bytes(r.into_body(), 65536).await?)?;
+        assert_eq!(v["segments"][0]["kind"], "on_screen");
+        Ok(())
+    }
+    #[test]
+    fn gallery_and_rpc() -> Result<()> {
+        let s = mcp::Service::new("http://127.0.0.1:18473")?;
+        let call = |method: &str| {
+            mcp::rpc(&s,&json!({"jsonrpc":"2.0","id":9,"method":method,"params":{"uri":"ui://findstill/gallery.html"}})).unwrap()
+        };
+        assert_eq!(
+            call("initialize")["result"]["serverInfo"]["name"],
+            "findstill"
+        );
+        assert!(
+            mcp::rpc(
+                &s,
+                &json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .is_none()
+        );
+        let tools = call("tools/list");
+        let list = store::array(&tools["result"]["tools"]);
+        assert_eq!(list.len(), 7);
+        for tool in list {
+            assert_eq!(tool["annotations"].as_object().unwrap().len(), 4);
+            let desc = store::strv(tool, "description").to_ascii_lowercase();
+            for forbidden in [
+                "you must",
+                "always ",
+                "never ",
+                "use this tool",
+                "call this",
+                "do not ",
+            ] {
+                assert!(
+                    !desc.contains(forbidden),
+                    "Tool description must state behaviour without instructions: {desc}"
+                );
+            }
+            if tool["name"] == "photo_thumbnails" {
+                assert_eq!(tool["_meta"]["ui"]["visibility"], json!(["app"]))
+            }
+        }
+        let r = call("resources/read");
+        assert_eq!(
+            r["result"]["contents"][0]["_meta"]["ui"]["csp"]["connectDomains"],
+            json!([])
+        );
+        assert!(store::strv(&r["result"]["contents"][0], "text").contains("photo_thumbnails"));
+        Ok(())
+    }
+    #[test]
+    fn exact_phrase_beats_separated_words() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let h = t.path();
+        fixture(h)?;
+        let d = indexer::writer(h, false)?;
+        d.execute(
+            "UPDATE assets SET metadata=json_set(metadata,'$.media_type','video') WHERE uuid=?",
+            [OTHER],
+        )?;
+        let v = indexer::writer(h, true)?;
+        v.execute(
+            "INSERT INTO texts(uuid,kind,start,end,text) VALUES(?,'said',0,1,'cafe and beach')",
+            [OTHER],
+        )?;
+        let raw = video_store::hits(&v, "cafe beach")?;
+        assert_eq!(raw[0]["uuid"], OTHER);
+        let mut s = store::Store::new(h.to_owned());
+        let res = s.search(&json!({"q":"cafe beach"}), None)?;
+        assert_eq!(res["results"][0]["uuid"], ID);
+        Ok(())
+    }
+    #[test]
+    fn thumbnail_is_private_and_stripped() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir()?;
+        let source = t.path().join("test.jpg");
+        let mut jpg = thumbnails::jpeg(image::DynamicImage::new_rgb8(800, 600), 800)?;
+        jpg.splice(2..2, [255, 254, 0, 9, 80, 82, 73, 86, 65, 84, 69]);
+        fs::write(&source, jpg)?;
+        let a = json!({"path":source});
+        let data = thumbnails::get(t.path(), &a, 512)?;
+        assert!(!data.windows(7).any(|s| s == b"PRIVATE"));
+        assert_eq!(image::load_from_memory(&data)?.width(), 512);
+        let dir = t.path().join("thumbnails");
+        assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
+        let cache = fs::read_dir(dir)?.next().unwrap()?;
+        assert_eq!(cache.metadata()?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+    #[test]
+    fn parity_and_idle() -> Result<()> {
+        if let Some(path) = std::env::var_os("FINDSTILL_PARITY_REFERENCE") {
+            model::parity(Path::new(&path))?;
+        }
+        if model::cache(false).is_ok() {
+            let mut m = model::QueryModel::default();
+            let v = m.query("a bicycle on a beach")?;
+            assert!(m.loaded());
+            m.unload(300);
+            assert!(m.loaded());
+            m.unload(0);
+            assert!(!m.loaded());
+            assert_eq!(v, m.query("a bicycle on a beach")?);
+            assert!(!m.loaded())
+        }
+        Ok(())
+    }
+}

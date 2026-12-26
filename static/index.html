@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Findstill</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#results">Skip to results</a>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <a class="brand-link" href="/" aria-label="Findstill home">
+          <svg class="brand-mark" viewBox="0 0 100 100" width="38" height="38" aria-hidden="true">
+            <rect x="6" y="18" width="88" height="64" rx="8" fill="var(--mark-body)" stroke="var(--mark-rim)" stroke-width="1.5"/>
+            <rect x="14" y="22.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="35" y="22.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="56" y="22.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="77" y="22.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="14" y="72.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="35" y="72.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="56" y="72.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="77" y="72.5" width="9" height="5" rx="1.6" fill="var(--mark-sprocket)"/>
+            <rect x="11" y="32" width="14" height="36" rx="2.5" fill="var(--mark-side)"/>
+            <rect x="75" y="32" width="14" height="36" rx="2.5" fill="var(--mark-side)"/>
+            <rect x="30" y="30.5" width="40" height="39" rx="4" fill="var(--mark-frame-bg)" stroke="var(--human)" stroke-width="4"/>
+            <path d="M34.5 65.5 L45.5 49 L52.5 57 L58 51.5 L65.5 65.5 Z" fill="var(--mark-peak)"/>
+            <circle cx="58.5" cy="42" r="4.4" fill="var(--mark-sun)"/>
+          </svg>
+          <h1>Findstill</h1>
+        </a>
+      </div>
+      <div class="topbar-meta">
+        <div class="status-cluster" id="status-cluster">
+          <span class="status-dot" id="status-dot" aria-hidden="true" hidden></span>
+          <span id="index-status" role="status">Connecting…</span>
+          <button id="refresh-status" class="link-button" type="button" hidden>Retry</button>
+        </div>
+        <button class="icon-control theme-toggle" data-theme-toggle type="button" aria-label="Theme: system. Switch to light">
+          <svg class="theme-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <g class="t-sun"><circle cx="12" cy="12" r="4.5"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.28 5.28l1.41 1.41M17.31 17.31l1.41 1.41M18.72 5.28l-1.41 1.41M6.69 17.31l-1.41 1.41"/></g>
+            <g class="t-moon"><path d="M20.2 14.8A8.5 8.5 0 0 1 9.2 3.8 8.5 8.5 0 1 0 20.2 14.8Z"/></g>
+            <g class="t-system"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17Z" fill="currentColor" stroke="none"/></g>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="search-section" aria-label="Search your Apple Photos">
+      <form id="search-form" novalidate>
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10.5" cy="10.5" r="6.75"/>
+            <path d="M15.6 15.6 20.5 20.5"/>
+          </svg>
+          <input id="query" name="q" type="search" placeholder="Search photos, or words in videos…" autocomplete="off" spellcheck="false" aria-label="Search photos and videos">
+          <kbd class="shortcut-hint" id="shortcut-hint" aria-hidden="true">/</kbd>
+          <button class="icon-control clear-query" id="clear-query" type="button" aria-label="Clear search" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m7 7 10 10M17 7 7 17"/></svg>
+          </button>
+          <button class="primary-button" id="search-button" type="submit">Search</button>
+        </div>
+
+        <div class="toolbar-row">
+          <div class="segmented" role="group" aria-label="Media type">
+            <button type="button" class="seg-btn" data-media="" aria-pressed="true">All</button>
+            <button type="button" class="seg-btn" data-media="image" aria-pressed="false">Photos</button>
+            <button type="button" class="seg-btn" data-media="video" aria-pressed="false">Videos</button>
+          </div>
+          <input type="hidden" id="media-type" name="media_type" value="">
+
+          <button type="button" class="filters-toggle" id="filters-toggle" aria-expanded="false" aria-controls="filters-panel">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+            <span>Filters</span>
+            <span class="filter-count" id="filter-count" hidden>0</span>
+          </button>
+
+          <div class="filters-panel" id="filters-panel">
+            <label class="filter-field">
+              <span class="sr-only">Person</span>
+              <select id="person" name="person" aria-label="Filter by person"><option value="">Anyone</option></select>
+            </label>
+            <label class="filter-field">
+              <span class="sr-only">Place</span>
+              <select id="place" name="place" aria-label="Filter by place"><option value="">Anywhere</option></select>
+            </label>
+            <label class="filter-field date-field">
+              <span class="field-prefix">From</span>
+              <input id="date-from" name="date_from" type="date" aria-label="Start date">
+            </label>
+            <label class="filter-field date-field">
+              <span class="field-prefix">To</span>
+              <input id="date-to" name="date_to" type="date" aria-label="End date">
+            </label>
+          </div>
+
+          <button class="link-button reset-button" id="clear-filters" type="button" hidden>Reset</button>
+        </div>
+      </form>
+      <p id="options-error" class="inline-error" role="status" hidden></p>
+    </section>
+
+    <section id="results" class="results-section" tabindex="-1" aria-labelledby="results-title">
+      <div class="results-header">
+        <h2 id="results-title">Recent</h2>
+        <p id="results-summary" role="status" aria-live="polite"></p>
+      </div>
+      <div id="search-error" class="state-message error-message" role="alert" hidden>
+        <h3>Search could not finish</h3>
+        <p id="search-error-text"></p>
+        <button id="retry-search" class="secondary-button" type="button">Try again</button>
+      </div>
+      <div id="empty-state" class="state-message" hidden>
+        <h3 id="empty-title">No matching moments</h3>
+        <p id="empty-description">Try a broader description or clear a filter.</p>
+        <button id="empty-reset" class="secondary-button" type="button">Clear search and filters</button>
+      </div>
+      <div id="gallery" class="gallery" aria-busy="false"></div>
+    </section>
+
+    <footer class="site-footer">
+      <span>Private, local on this Mac</span>
+      <span id="index-detail"></span>
+    </footer>
+  </main>
+
+  <dialog id="detail-dialog" aria-labelledby="detail-title">
+    <div class="detail-shell">
+      <div class="detail-stage">
+        <button id="prev-asset" class="nav-arrow nav-prev" type="button" aria-label="Previous result" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 6-6 6 6 6"/></svg>
+        </button>
+        <img id="detail-image" alt="" hidden>
+        <p id="detail-preview-error" hidden>Preview unavailable. You can still open the original in Photos.</p>
+        <button id="next-asset" class="nav-arrow nav-next" type="button" aria-label="Next result" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 6 6 6-6 6"/></svg>
+        </button>
+        <span class="stage-chip" id="detail-stage-chip">Local preview</span>
+      </div>
+
+      <aside class="detail-panel">
+        <div class="detail-head">
+          <h2 id="detail-title">Details</h2>
+          <button id="close-detail" class="icon-control" type="button" aria-label="Close details">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></svg>
+          </button>
+        </div>
+
+        <p id="detail-loading" class="detail-muted" role="status" hidden>Loading details…</p>
+
+        <div id="moment-callout" class="moment-callout" hidden>
+          <div class="moment-callout-head">
+            <span class="moment-pill" id="moment-callout-kind"></span>
+            <span class="moment-time" id="moment-callout-time"></span>
+          </div>
+          <p class="moment-snippet" id="moment-callout-snippet" hidden></p>
+        </div>
+
+        <dl id="detail-metadata" class="meta-list"></dl>
+
+        <section id="transcript-section" class="transcript-section" hidden aria-label="Video transcript and on-screen text">
+          <div class="transcript-head">
+            <h3>Video transcript</h3>
+            <span id="transcript-meta" class="transcript-meta"></span>
+          </div>
+          <div id="transcript-list" class="transcript-list"></div>
+        </section>
+
+        <div class="detail-actions">
+          <p id="detail-error" class="inline-error" role="alert" hidden></p>
+          <button id="open-photos" class="primary-button open-button" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4 10.5 13.5"/><path d="M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/></svg>
+            <span>Open in Photos</span>
+          </button>
+          <p class="detail-note" id="detail-scope">Opens the exact original in Apple Photos.</p>
+        </div>
+      </aside>
+    </div>
+  </dialog>
+</body>
+</html>

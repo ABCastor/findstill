@@ -1,0 +1,48 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "findstill",
+  "version": "1.0.0",
+  "description": "Search your local Apple Photos library by visual description, speech, or on-screen video text.",
+  "author": {
+    "name": "Anneo22",
+    "url": "https://github.com/Anneo22"
+  },
+  "homepage": "https://github.com/Anneo22/findstill",
+  "repository": "https://github.com/Anneo22/findstill",
+  "license": "Apache-2.0",
+  "keywords": [
+    "apple-photos",
+    "photos",
+    "video-search",
+    "semantic-search",
+    "macos",
+    "local-first"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Findstill",
+        "shortDescription": "Search local Apple Photos and video moments",
+        "longDescription": "Findstill searches your local Apple Photos library on macOS by describing what a picture shows, or by words spoken or written on screen inside videos. Narrow results by person, place, date range and media type, read full timestamped video transcripts, and open any match directly in Apple Photos.",
+        "developerName": "Anneo22",
+        "category": "Productivity",
+        "capabilities": [
+          "Visual photo search on device with SigLIP2",
+          "In-video search by frame, speech and on-screen text",
+          "Full timestamped video transcript lookup",
+          "Filter by people, places, dates and media type",
+          "Open exact items in Apple Photos"
+        ],
+        "websiteURL": "https://github.com/Anneo22/findstill",
+        "supportURL": "https://github.com/Anneo22/findstill/issues",
+        "defaultPrompt": [
+          "Find photos of a bicycle near the beach",
+          "Search my videos for where someone said departure time",
+          "Show photos from Lisbon with Elena in 2025"
+        ],
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}

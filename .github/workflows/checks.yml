@@ -1,0 +1,70 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Verify Swift 6.2+ and compile unified Apple Swift helper
+        run: |
+          swiftc --version
+          python3 -c 'import re, subprocess, sys; out = subprocess.check_output(["swiftc", "--version"], text=True); m = re.search(r"version (\d+)\.(\d+)", out); assert m and (int(m.group(1)), int(m.group(2))) >= (6, 2), f"Need Swift >= 6.2 for SpeechAnalyzer, got: {out}"'
+          swiftc -O -target arm64-apple-macosx14.0 native/findstill-apple.swift -o findstill-apple \
+            -framework AVFoundation -framework CoreGraphics -framework Foundation \
+            -framework ImageIO -framework NaturalLanguage -framework Photos \
+            -framework Speech -framework UniformTypeIdentifiers -framework Vision
+          ./findstill-apple locales
+
+  manifests-and-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - run: node scripts/check-server-json.mjs
+      - run: node scripts/check-ui-buttons.mjs
+      - run: node --check bin/findstill.js && node --check bin/findstill-mcp.js
+      - run: node --check static/app.js && node --check static/theme.js
+      - name: Verify icon assets exist and are consistent
+        run: |
+          test -s docs/findstill-mark.svg
+          test -s docs/findstill-icon-512.png
+          test -s static/favicon.svg
+          test -s raycast/assets/extension-icon.png
+          test -s claude-plugin/.claude-plugin/icon.png
+          test -s plugin/assets/icon.png
+          cmp -s docs/findstill-icon-512.png raycast/assets/extension-icon.png
+          cmp -s docs/findstill-icon-512.png claude-plugin/.claude-plugin/icon.png
+          cmp -s docs/findstill-icon-512.png plugin/assets/icon.png
+
+  raycast:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: raycast
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx prettier --check src
+
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python scripts/check_privacy.py

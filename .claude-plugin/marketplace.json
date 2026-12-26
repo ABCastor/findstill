@@ -1,0 +1,25 @@
+{
+  "name": "findstill",
+  "owner": {
+    "name": "Anneo22",
+    "url": "https://github.com/Anneo22"
+  },
+  "metadata": {
+    "description": "Local Apple Photos semantic photo and video search for macOS.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "findstill",
+      "source": "./claude-plugin",
+      "description": "Search your local Apple Photos library by describing a picture, or by words said or shown on screen inside videos, with an inline photo gallery.",
+      "version": "1.0.0",
+      "author": {
+        "name": "Anneo22",
+        "url": "https://github.com/Anneo22"
+      },
+      "repository": "https://github.com/Anneo22/findstill",
+      "license": "Apache-2.0"
+    }
+  ]
+}

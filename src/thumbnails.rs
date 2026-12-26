@@ -1,0 +1,72 @@
+use crate::{
+    install::{atomic, private_dir},
+    model,
+    store::{array, strv},
+};
+use anyhow::{Result, bail, ensure};
+use serde_json::Value;
+use serde_json::json;
+use std::{fs, os::unix::fs::MetadataExt, path::Path};
+pub fn jpeg(img: image::DynamicImage, edge: u32) -> Result<Vec<u8>> {
+    let img = if img.width().max(img.height()) > edge {
+        img.resize(edge, edge, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let mut rgb = img.to_rgb8();
+    if img.color().has_alpha() {
+        for (p, a) in rgb.pixels_mut().zip(img.to_rgba8().pixels()) {
+            for c in &mut p.0 {
+                *c = 255 - ((255 - *c as u16) * a[3] as u16 / 255) as u8
+            }
+        }
+    }
+    let mut bytes = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82).encode_image(&rgb)?;
+    Ok(bytes)
+}
+fn render(home: &Path, path: &Path, edge: u32) -> Result<Vec<u8>> {
+    let path = path.canonicalize()?;
+    let m = path.metadata()?;
+    ensure!(m.is_file());
+    let key = crate::indexer::digest(json!([
+        "jpeg-v2",
+        edge,
+        [
+            path,
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+            m.ctime() * 1_000_000_000 + m.ctime_nsec()
+        ]
+    ]));
+    let dir = home.join("thumbnails");
+    ensure!(!dir.is_symlink());
+    let dest = dir.join(format!("{key}.jpg"));
+    ensure!(!dest.is_symlink());
+    if dest.is_file() {
+        return Ok(fs::read(dest)?);
+    }
+    let (w, h) = image::image_dimensions(&path)?;
+    ensure!(w as u64 * h as u64 <= 40_000_000);
+    let data = jpeg(model::decode(&path)?, edge)?;
+    ensure!(path.metadata()?.modified()? == m.modified()?);
+    if std::env::var_os("FINDSTILL_READ_ONLY").is_none() {
+        private_dir(&dir)?;
+        atomic(&dest, &data)?
+    }
+    Ok(data)
+}
+pub fn get(home: &Path, a: &Value, edge: u32) -> Result<Vec<u8>> {
+    for p in
+        std::iter::once(strv(a, "path")).chain(array(&a["paths"]).iter().filter_map(Value::as_str))
+    {
+        if !p.is_empty()
+            && let Ok(data) = render(home, Path::new(p), edge)
+        {
+            return Ok(data);
+        }
+    }
+    bail!("Preview unavailable")
+}

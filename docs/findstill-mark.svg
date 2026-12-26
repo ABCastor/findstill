@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="Findstill">
+  <title>Findstill</title>
+  <style>
+    :root {
+      --fs-body: #171612;
+      --fs-rim: none;
+      --fs-sprocket: #FAF9F4;
+      --fs-side: #3E3B34;
+      --fs-frame-bg: #FAF9F4;
+      --fs-accent: #C4552A;
+      --fs-peak: #171612;
+      --fs-sun: #006770;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --fs-body: #25231F;
+        --fs-rim: #45413A;
+        --fs-sprocket: #E9E6DF;
+        --fs-side: #3C3932;
+        --fs-frame-bg: #F4F1E8;
+        --fs-accent: #DC693C;
+        --fs-peak: #171612;
+        --fs-sun: #007A85;
+      }
+    }
+  </style>
+  <rect x="6" y="18" width="88" height="64" rx="8" fill="var(--fs-body)" stroke="var(--fs-rim)" stroke-width="1.5"/>
+  <!-- 4 crisp sprocket slots top & bottom -->
+  <rect x="14" y="22.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="35" y="22.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="56" y="22.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="77" y="22.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="14" y="72.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="35" y="72.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="56" y="72.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <rect x="77" y="72.5" width="9" height="5" rx="1.6" fill="var(--fs-sprocket)"/>
+  <!-- Quiet flanking footage frames -->
+  <rect x="11" y="32" width="14" height="36" rx="2.5" fill="var(--fs-side)"/>
+  <rect x="75" y="32" width="14" height="36" rx="2.5" fill="var(--fs-side)"/>
+  <!-- Highlighted still frame -->
+  <rect x="30" y="30.5" width="40" height="39" rx="4" fill="var(--fs-frame-bg)" stroke="var(--fs-accent)" stroke-width="4"/>
+  <path d="M34.5 65.5 L45.5 49 L52.5 57 L58 51.5 L65.5 65.5 Z" fill="var(--fs-peak)"/>
+  <circle cx="58.5" cy="42" r="4.4" fill="var(--fs-sun)"/>
+</svg>
