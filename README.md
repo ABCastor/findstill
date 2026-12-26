@@ -1,6 +1,6 @@
 <p><img src="docs/findstill-mark.svg" width="40" alt=""><img src="docs/findstill-title.svg" width="172" alt="Findstill"></p>
 
-Findstill is a local search engine for Apple Photos on Apple Silicon Macs, written in [Rust](https://www.rust-lang.org) and Swift. Describe a picture, or a phrase someone said or showed inside a video, then filter by people, places, dates or media type from a browser gallery, a JSON CLI, an AI chat over [MCP](https://modelcontextprotocol.io) or [Raycast](https://www.raycast.com).
+Findstill is a local search engine for Apple Photos on Apple Silicon Macs, written in [Rust](https://www.rust-lang.org) and Swift. Describe a picture, or a phrase someone said or showed inside a video, then narrow by people, places, dates, media type, or indexed transcripts from a three-plane browser workspace, a JSON CLI, an AI chat over [MCP](https://modelcontextprotocol.io), or [Raycast](https://www.raycast.com).
 
 It embeds your local photo previews and sampled video frames on your Mac with Google's [SigLIP2](https://huggingface.co/google/siglip2-base-patch16-224) model running on Metal through [Candle](https://github.com/huggingface/candle). Apple Photos search matches Apple's own tags and exposes no API for other apps or agents to query.
 
@@ -42,17 +42,20 @@ The first `findstill index` run downloads the pinned [SigLIP2 Base](https://hugg
 
 ## Performance
 
-Measured on an Apple Silicon Mac against a live library of 29,213 photos and 1,545 indexed videos (14,215 video frames, 4,938 speech and OCR segments, 140 queries via `python3 scripts/bench_search.py --rounds 5`):
+Measured on an Apple Silicon Mac against a live library of 29,214 photos and 1,545 indexed videos (14,215 video frames, 4,938 speech and OCR segments, 140 warm queries via `python3 scripts/bench_search.py --rounds 5`):
 
 | Metric | Measured |
 |---|---|
-| Warm search latency (median / p95) | 3.0 ms / 14.1 ms |
+| Warm search latency (median / p95) | 2.0 ms / 15.8 ms (server 1.4 ms / 14.6 ms) |
+| Brand-new uncached semantic query (median) | 9.8 ms |
+| Cached filter options (`/api/options`, median) | 0.65 ms |
+| Metadata-filtered browse (median) | 0.63 ms |
 | Server startup to ready | 38 ms |
-| Startup / idle memory after unload (RSS) | 11.6 MB / 18.8 MB |
-| Warm server memory while model loaded (RSS) | 331 MB to 932 MB (mmap page residency) |
+| Warm server memory while model loaded (RSS) | 347 MB |
+| Idle memory after model unload (preloaded index, RSS) | 142 MB |
 | Direct `Photos.sqlite` metadata scan | 0.70 s |
 
-The text encoder memory-maps the SigLIP2 token embedding table on CPU and runs the transformer on Metal, keeping only the active query rows resident. Run `python3 scripts/bench_search.py` against your own running service to measure your library.
+The text encoder reads only the active query rows from the SigLIP2 token table via `pread`, runs the transformer in F16 on Metal, and keeps the full-library index and facet counts in memory with automatic invalidation on SQLite writes. Run `python3 scripts/bench_search.py` against your own running service to measure your library.
 
 ## Search from the CLI or an agent
 
@@ -69,7 +72,7 @@ findstill open 12345678-1234-1234-1234-123456789012
 
 Every command returns JSON. `asset --preview-path` prints a local preview path an agent can open directly. `transcript` returns the complete timestamped speech transcript and on-screen OCR text for a video. `options` lists exact person and place strings present in the library. Similarity scores rank matches relative to each other and are not probabilities; inspect the returned image before acting on a match. Named people come from Photos face metadata.
 
-The dashboard and CLI share the same local index and loopback HTTP server (`127.0.0.1:18473`), with no remote auth or cloud endpoint. Agents with shell access can use the CLI directly using the bundled [agent skill](agent-skill/SKILL.md).
+The local browser workspace (`http://127.0.0.1:18473`) gives you a collapsible left rail with live library, photo, video, and speech-or-text counts plus people, places, and date filters, a live search bar (`/` or `Cmd+K`), a Comfortable/Compact grid switch, a slide-in inspector pane (`←`/`→` or `j`/`k`) with clickable timestamped video transcripts, and a fullscreen preview (`F`). It shares the same loopback HTTP server and index as the CLI, with no remote auth or cloud endpoint. Agents with shell access can use the CLI directly using the bundled [agent skill](agent-skill/SKILL.md).
 
 `open` selects the exact item in Apple Photos and may prompt for Photos automation permission. The optional `export` command writes a selected asset into a new private folder with a SHA-256 hash using a separately configured signed Photos helper (`install --photos-helper-app /path/to/Helper.app`, not distributed here). `export --download-missing` fetches only the requested item from iCloud.
 

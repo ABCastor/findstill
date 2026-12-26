@@ -49,6 +49,9 @@ jobs:
             -framework ImageIO -framework NaturalLanguage -framework Photos \
             -framework Speech -framework UniformTypeIdentifiers -framework Vision
           chmod 0755 native-bin/findstill native-bin/findstill-apple
+          codesign -v native-bin/findstill
+          ./native-bin/findstill --version
+          ./native-bin/findstill --help >/dev/null
           ./native-bin/findstill-apple locales
 
       - name: Publish to npm

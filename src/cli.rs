@@ -73,7 +73,7 @@ enum Cmd {
         mode: Option<String>,
         #[arg(long)]
         locales: Option<String>,
-        #[arg(long,value_parser=["helper","photokit","osxphotos"])]
+        #[arg(long,value_parser=["helper","photokit"])]
         fetcher: Option<String>,
         #[arg(long,value_parser=["medium","original"])]
         quality: Option<String>,
@@ -93,7 +93,7 @@ enum Cmd {
     Install {
         #[arg(long)]
         photos_library: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         photos_python: Option<PathBuf>,
         #[arg(long)]
         photos_helper_app: Option<PathBuf>,
@@ -105,8 +105,6 @@ enum Cmd {
         compare_snapshot: bool,
         #[arg(long)]
         parity: Option<PathBuf>,
-        #[arg(long)]
-        bench_vectors: bool,
     },
 }
 pub fn run() -> Result<()> {
@@ -234,20 +232,19 @@ pub fn run() -> Result<()> {
         } => fetch::export(&install::settings(&h)?, &uuid, &out, download_missing)?,
         Cmd::Install {
             photos_library,
-            photos_python,
+            photos_python: _,
             photos_helper_app,
             port,
         } => install::install(
             &h,
             json!({
-                "photos_library":photos_library,"photos_python":photos_python,
+                "photos_library":photos_library,
                 "photos_helper_app":photos_helper_app,"port":port
             }),
         )?,
         Cmd::Doctor {
             compare_snapshot,
             parity,
-            bench_vectors,
         } => {
             let mut d = json!({
                 "model_cached":model::cache(false).is_ok(),
@@ -260,9 +257,7 @@ pub fn run() -> Result<()> {
             if let Some(path) = parity {
                 d["parity"] = model::parity(&path)?;
             }
-            if bench_vectors {
-                d["vectors"] = crate::store::benchmark();
-            }
+
             d
         }
     };

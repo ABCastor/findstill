@@ -121,6 +121,10 @@ pub fn canonical(s: &str) -> Result<String> {
         .to_uppercase())
 }
 fn validate(p: &mut Value) -> Result<()> {
+    ensure!(
+        p.get("has_text").is_none()
+            || matches!(strv(p, "has_text"), "" | "0" | "false" | "1" | "true")
+    );
     let n = strv(p, "limit");
     let n = if n.is_empty() {
         60
@@ -153,7 +157,9 @@ fn handle(app: Shared, path: &str, mut p: Value) -> Result<Response> {
             v["query_model_idle_seconds"] = json!(app.idle);
             Ok(Json(v).into_response())
         }
-        "/api/options" => Ok(Json(store().options()?).into_response()),
+        "/api/options" => {
+            Ok(([("content-type", "application/json")], store().options()?).into_response())
+        }
         "/api/search" => {
             let start = Instant::now();
             if validate(&mut p).is_err() {
@@ -273,6 +279,14 @@ pub fn router(home: PathBuf, idle: u64) -> Router {
         model: Mutex::new(QueryModel::default()),
         idle,
         permits: Arc::new(Semaphore::new(4)),
+    });
+    let warm = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = warm
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options();
     });
     let weak = Arc::downgrade(&app);
     tokio::spawn(async move {

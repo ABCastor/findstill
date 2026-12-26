@@ -9,22 +9,45 @@
     try { choice = localStorage.getItem(storageKey) || choice; } catch {}
   }
   if (!choices.includes(choice)) choice = 'system';
+
   const root = document.documentElement;
-  root.dataset.themeChoice = choice;
+  const media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function resolvedTheme(c) {
+    if (c === 'light' || c === 'dark') return c;
+    return media && media.matches ? 'dark' : 'light';
+  }
+
+  function apply() {
+    root.dataset.themeChoice = choice;
+    root.dataset.theme = resolvedTheme(choice);
+  }
+
+  apply();
+  if (media && typeof media.addEventListener === 'function') {
+    media.addEventListener('change', () => {
+      if (choice === 'system') apply();
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
-    const button = document.querySelector('[data-theme-toggle]');
-    if (!button) return;
+    const buttons = document.querySelectorAll('[data-theme-toggle]');
+    if (!buttons.length) return;
     function render() {
-      root.dataset.themeChoice = choice;
+      apply();
       const next = choices[(choices.indexOf(choice) + 1) % choices.length];
-      button.setAttribute('aria-label', `Theme: ${choice}. Switch to ${next}`);
-      button.title = `Theme: ${choice}. Switch to ${next}`;
-      button.setAttribute('aria-pressed', String(choice !== 'system'));
+      const label = `Theme: ${choice}. Switch to ${next}`;
+      buttons.forEach((button) => {
+        button.setAttribute('aria-label', label);
+        button.title = label;
+      });
     }
-    button.addEventListener('click', () => {
-      choice = choices[(choices.indexOf(choice) + 1) % choices.length];
-      try { localStorage.setItem(storageKey, choice); } catch {}
-      render();
+    buttons.forEach((button) => {
+      button.addEventListener('click', () => {
+        choice = choices[(choices.indexOf(choice) + 1) % choices.length];
+        try { localStorage.setItem(storageKey, choice); } catch {}
+        render();
+      });
     });
     render();
   });

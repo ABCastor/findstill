@@ -155,6 +155,7 @@ pub fn export(c: &Value, id: &str, out: &Path, download: bool) -> Result<Value> 
 pub fn method(c: &Value) -> &str {
     c["video_fetcher"]
         .as_str()
+        .filter(|s| matches!(*s, "helper" | "photokit"))
         .unwrap_or(if c["photos_helper_app"].is_string() {
             "helper"
         } else {
@@ -178,52 +179,6 @@ pub fn fetch(home: &Path, c: &Value, a: &Value, out: &Path) -> Result<PathBuf> {
             )?;
             let result: Value = serde_json::from_slice(&data)?;
             validate(&dir, Path::new(strv(&result, "path")))
-        }
-        "osxphotos" => {
-            let python = Path::new(
-                c["photos_python"]
-                    .as_str()
-                    .context("Configure photos_python")?,
-            );
-            let mut cmd = Command::new(python);
-            cmd.arg(python.with_file_name("osxphotos"))
-                .arg("export")
-                .arg(&dir)
-                .args([
-                    "--uuid",
-                    &id,
-                    "--download-missing",
-                    "--skip-edited",
-                    "--skip-live",
-                    "--skip-raw",
-                    "--skip-bursts",
-                    "--no-progress",
-                    "--filename",
-                    "original",
-                ]);
-            if c["video_osxphotos_photokit"] == true {
-                cmd.arg("--use-photokit");
-            }
-            if let Some(lib) = c["photos_library"].as_str() {
-                cmd.args(["--library", lib]);
-            }
-            run(&mut cmd, secs + 360)?;
-            let files: Vec<_> = fs::read_dir(&dir)?
-                .flatten()
-                .map(|f| f.path())
-                .filter(|p| {
-                    matches!(
-                        p.extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or_default()
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "mov" | "mp4" | "m4v" | "avi" | "3gp" | "mts" | "hevc"
-                    )
-                })
-                .collect();
-            ensure!(files.len() == 1);
-            validate(&dir, &files[0])
         }
         _ => anyhow::bail!("Unknown video fetcher"),
     }

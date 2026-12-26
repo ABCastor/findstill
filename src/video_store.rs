@@ -30,7 +30,7 @@ use crate::store::*;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 pub fn label(t: f64) -> String {
     let s = t.round_ties_even() as u64;
     if s >= 3600 {
@@ -99,17 +99,36 @@ pub fn hits(db: &Connection, q: &str) -> Result<Vec<Value>> {
 }
 #[derive(Default)]
 pub struct Frames {
-    pub rows: Vec<(i64, String, f64)>,
+    pub rows: Vec<Frame>,
+    pub text_uuids: HashSet<String>,
+    last_text: i64,
+    text_count: usize,
     pub matrix: Vec<f32>,
     sig: Signature,
 }
+pub struct Frame {
+    pub id: i64,
+    pub uuid: String,
+    pub time: f64,
+    pub asset_idx: Option<usize>,
+}
 impl Frames {
-    pub fn refresh(&mut self, path: &Path, db: &Connection) -> Result<()> {
-        let sig = signature(path);
-        if self.sig == sig {
-            return Ok(());
+    pub fn refresh(
+        &mut self,
+        sig: Signature,
+        db: &Connection,
+        ids: &HashMap<String, usize>,
+        remap: bool,
+    ) -> Result<bool> {
+        if remap {
+            for f in &mut self.rows {
+                f.asset_idx = ids.get(&f.uuid).copied();
+            }
         }
-        let last = self.rows.last().map_or(0, |x| x.0);
+        if self.sig == sig {
+            return Ok(false);
+        }
+        let last = self.rows.last().map_or(0, |x| x.id);
         let tx = db.unchecked_transaction()?;
         let retained: i64 =
             tx.query_row("SELECT count(*) FROM frames WHERE id<=?", [last], |r| {
@@ -120,12 +139,37 @@ impl Frames {
         }
         let mut stmt =
             tx.prepare("SELECT id,uuid,t,embedding FROM frames WHERE id>? ORDER BY id")?;
-        let mut rows = stmt.query([self.rows.last().map_or(0, |x| x.0)])?;
+        let mut rows = stmt.query([self.rows.last().map_or(0, |x| x.id)])?;
         while let Some(r) = rows.next()? {
             add_vector(&mut self.matrix, r.get_ref(3)?.as_blob()?)?;
-            self.rows.push((r.get(0)?, r.get(1)?, r.get(2)?))
+            let uuid: String = r.get(1)?;
+            self.rows.push(Frame {
+                id: r.get(0)?,
+                asset_idx: ids.get(&uuid).copied(),
+                uuid,
+                time: r.get(2)?,
+            })
+        }
+        let retained: usize = tx.query_row(
+            "SELECT count(*) FROM texts WHERE id<=?",
+            [self.last_text],
+            |r| r.get(0),
+        )?;
+        if retained != self.text_count {
+            self.last_text = 0;
+            self.text_count = 0;
+            self.text_uuids.clear();
+        }
+        let mut stmt = tx.prepare("SELECT id,uuid,kind FROM texts WHERE id>? ORDER BY id")?;
+        let mut rows = stmt.query([self.last_text])?;
+        while let Some(r) = rows.next()? {
+            if matches!(r.get_ref(2)?.as_str()?, "said" | "on_screen") {
+                self.text_uuids.insert(r.get(1)?);
+            }
+            self.last_text = r.get(0)?;
+            self.text_count += 1;
         }
         self.sig = sig;
-        Ok(())
+        Ok(true)
     }
 }

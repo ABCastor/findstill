@@ -95,7 +95,7 @@ pub fn helper(h: &Path) -> Result<PathBuf> {
     Ok(bin)
 }
 pub fn install(h: &Path, changes: Value) -> Result<Value> {
-    for k in ["photos_python", "photos_library", "photos_helper_app"] {
+    for k in ["photos_library", "photos_helper_app"] {
         if let Some(s) = changes[k].as_str() {
             ensure!(Path::new(s).exists(), "Configured path missing")
         }

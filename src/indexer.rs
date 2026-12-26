@@ -167,7 +167,7 @@ pub fn index(h: &Path, batch: usize, limit: Option<usize>) -> Result<Value> {
     )?;
     let result = (|| -> Result<Value> {
         let start = std::time::Instant::now();
-        let snap = photos::snapshot(h, &c)?;
+        let snap = photos::snapshot(&c)?;
         ensure!(snap["assets"].is_array());
         let assets = array(&snap["assets"]);
         atomic(&h.join("snapshot.json"), &serde_json::to_vec(&snap)?)?;
@@ -241,6 +241,9 @@ pub fn index(h: &Path, batch: usize, limit: Option<usize>) -> Result<Value> {
     let mut out = result?;
     if c["video_search"] == true && limit.is_none() {
         out["video"] = crate::video::index(h, None, &[], false)?
+    }
+    if let Err(err) = crate::thumbnails::prune(h, 4000) {
+        eprintln!("Warning: thumbnail cache prune skipped: {err}");
     }
     Ok(out)
 }

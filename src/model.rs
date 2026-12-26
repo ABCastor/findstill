@@ -5,6 +5,7 @@ use lru::LruCache;
 use memmap2::Mmap;
 use std::{
     fs::File,
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -160,37 +161,77 @@ pub fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     }
     v
 }
+pub(crate) struct TokenRows {
+    file: File,
+    offset: u64,
+    common: Vec<f32>,
+}
+impl TokenRows {
+    pub(crate) fn new(file: File, offset: u64) -> Result<Self> {
+        let mut common = vec![0.; 2 * W];
+        file.read_exact_at(bytemuck::cast_slice_mut(&mut common), offset)?;
+        Ok(Self {
+            file,
+            offset,
+            common,
+        })
+    }
+    pub(crate) fn lookup(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        let mut rows = vec![0.; ids.len() * W];
+        let mut seen = std::collections::HashMap::new();
+        for (i, &id) in ids.iter().enumerate() {
+            ensure!(id < 256000);
+            let start = i * W;
+            if id < 2 {
+                let p = id as usize * W;
+                rows[start..start + W].copy_from_slice(&self.common[p..p + W]);
+            } else if let Some(&p) = seen.get(&id) {
+                rows.copy_within(p..p + W, start);
+            } else {
+                self.file.read_exact_at(
+                    bytemuck::cast_slice_mut(&mut rows[start..start + W]),
+                    self.offset + id as u64 * (W * 4) as u64,
+                )?;
+                seen.insert(id, start);
+            }
+        }
+        Ok(rows)
+    }
+}
+fn tokenizer(dir: &Path) -> Result<Tokenizer> {
+    let mut tok = Tokenizer::from_file(dir.join("tokenizer.json"))
+        .map_err(|_| anyhow::anyhow!("Invalid tokenizer"))?;
+    tok.with_padding(None);
+    tok.with_truncation(None)
+        .map_err(|_| anyhow::anyhow!("Invalid truncation"))?;
+    Ok(tok)
+}
 pub struct Text {
     tower: Tower,
     head: Linear,
     tok: Tokenizer,
-    map: Mmap,
-    offset: usize,
+    tokens: TokenRows,
 }
 impl Text {
     pub fn load() -> Result<Self> {
         let dir = cache(false)?;
         let d = device()?;
+        let dtype = if d.is_metal() { DType::F16 } else { DType::F32 };
         let path = dir.join("model.safetensors");
         // Cache files are immutable by revision. Downloads are installed by atomic rename.
-        let map = unsafe { Mmap::map(&File::open(&path)?)? };
+        let file = File::open(&path)?;
+        let map = unsafe { Mmap::map(&file)? };
         let st = safetensors::SafeTensors::deserialize(&map)?;
         let table = st.tensor("text_model.embeddings.token_embedding.weight")?;
         ensure!(table.shape() == [256000, W] && table.dtype() == safetensors::Dtype::F32);
         let offset = table.data().as_ptr() as usize - map.as_ptr() as usize;
-        let v = unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, &d)? }
-            .pp("text_model");
-        let mut tok = Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|_| anyhow::anyhow!("Invalid tokenizer"))?;
-        tok.with_padding(None);
-        tok.with_truncation(None)
-            .map_err(|_| anyhow::anyhow!("Invalid truncation"))?;
+        let v =
+            unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, &d)? }.pp("text_model");
         Ok(Self {
             tower: Tower::load(v.clone(), true)?,
             head: linear(W, W, v.pp("head"))?,
-            tok,
-            map,
-            offset,
+            tok: tokenizer(&dir)?,
+            tokens: TokenRows::new(file, offset as u64)?,
         })
     }
     pub fn ids(&self, q: &str) -> Result<Vec<u32>> {
@@ -206,16 +247,16 @@ impl Text {
         Ok(ids)
     }
     pub fn encode(&self, q: &str) -> Result<Vec<f32>> {
-        let mut rows = Vec::with_capacity(64 * W);
-        for id in self.ids(q)? {
-            ensure!(id < 256000);
-            let p = self.offset + id as usize * W * 4;
-            rows.extend_from_slice(bytemuck::cast_slice::<u8, f32>(&self.map[p..p + W * 4]))
-        }
-        let x = Tensor::from_vec(rows, (1, 64, W), self.tower.pos.device())?;
+        let rows = self.tokens.lookup(&self.ids(q)?)?;
+        let x = Tensor::from_vec(rows, (1, 64, W), self.tower.pos.device())?
+            .to_dtype(self.tower.pos.dtype())?;
         let last = self.tower.run(x)?.narrow(1, 63, 1)?.reshape((1, W))?;
         Ok(normalize(
-            self.head.forward(&last)?.flatten_all()?.to_vec1()?,
+            self.head
+                .forward(&last)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1()?,
         ))
     }
 }

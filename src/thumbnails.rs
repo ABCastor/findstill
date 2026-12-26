@@ -70,3 +70,39 @@ pub fn get(home: &Path, a: &Value, edge: u32) -> Result<Vec<u8>> {
     }
     bail!("Preview unavailable")
 }
+
+pub fn prune(home: &Path, cap: usize) -> Result<()> {
+    let dir = home.join("thumbnails");
+    ensure!(!dir.is_symlink());
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_file()
+            && path.extension().is_some_and(|ext| ext == "jpg")
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+        {
+            files.push((modified, path));
+        }
+    }
+    if files.len() > cap {
+        files.sort_unstable();
+        for (_, path) in files.drain(..files.len() - cap) {
+            if let Err(err) = fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(())
+}

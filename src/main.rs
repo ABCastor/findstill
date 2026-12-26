@@ -379,8 +379,101 @@ mod tests {
             m.unload(0);
             assert!(!m.loaded());
             assert_eq!(v, m.query("a bicycle on a beach")?);
-            assert!(!m.loaded())
+            assert!(!m.loaded());
+            assert_eq!(m.query("another uncached bicycle")?.len(), 768);
+            assert!(m.loaded())
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_options_and_video_text_filter() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let h = tmp.path();
+        fixture(h)?;
+        let mut store = store::Store::new(h.to_owned());
+        let first = store.options()?;
+        assert_eq!(first.as_ptr(), store.options()?.as_ptr());
+        let app = server::router(h.to_owned(), 300);
+        let get = |url: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let options: Value = serde_json::from_slice(
+            &to_bytes(get("/api/options").await?.into_body(), usize::MAX).await?,
+        )?;
+        assert_eq!(
+            options,
+            json!({"counts":{"total":2,"image":1,"video":1,"with_text":1},"persons":["Test"],"places":["Café"],"person_counts":[["Test",2]],"place_counts":[["Café",2]]})
+        );
+        for flag in ["1", "true"] {
+            let response = get(&format!("/api/search?has_text={flag}")).await?;
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+            assert_eq!(body["total"], 1);
+            assert_eq!(body["results"][0]["uuid"], ID);
+        }
+        assert_eq!(get("/api/search?has_text=maybe").await?.status(), 422);
+        let db = indexer::writer(h, true)?;
+        db.execute("DELETE FROM texts", [])?;
+        let p = json!({"has_text":"1"});
+        assert_eq!(store.search(&p, None)?["total"], 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&store.options()?)?["counts"]["with_text"],
+            0
+        );
+        db.execute(
+            "INSERT INTO texts(uuid,kind,start,end,text) VALUES(?,'on_screen',1,2,'gate')",
+            [ID],
+        )?;
+        assert_eq!(
+            store.search(&p, Some(&vector(0)))?["results"][0]["uuid"],
+            ID
+        );
+        Ok(())
+    }
+    #[test]
+    fn token_rows_match_float_table() -> Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile()?;
+        let data: Vec<f32> = (0..4 * 768).map(|i| i as f32 / 7.).collect();
+        file.write_all(b"header")?;
+        file.write_all(bytemuck::cast_slice(&data))?;
+        let table = model::TokenRows::new(file, 6)?;
+        let ids = [3, 0, 1, 2, 3, 1, 0];
+        let rows = table.lookup(&ids)?;
+        for (row, id) in rows.as_chunks::<768>().0.iter().zip(ids) {
+            let offset = id as usize * 768;
+            assert_eq!(row, &data[offset..offset + 768]);
+        }
+        assert!(table.lookup(&[4]).is_err());
+        assert!(table.lookup(&[256000]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn thumbnail_pruning_keeps_newest() -> Result<()> {
+        use std::time::{Duration, SystemTime};
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("thumbnails");
+        fs::create_dir(&dir)?;
+        let path = |i: u64| dir.join(format!("{i:064x}.jpg"));
+        for i in [3, 1, 2] {
+            fs::File::create(path(i))?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(i))?;
+        }
+        fs::write(dir.join("unrelated.jpg"), [])?;
+        thumbnails::prune(tmp.path(), 2)?;
+        assert!(
+            !path(1).exists()
+                && path(2).exists()
+                && path(3).exists()
+                && dir.join("unrelated.jpg").exists()
+        );
         Ok(())
     }
 }

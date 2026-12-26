@@ -21,7 +21,6 @@ candle-core = "0.9"
 candle-nn = "0.9"
 chrono = "0.4"
 clap = {version="4", features=["derive","env"]}
-half = "2"
 image = {version="0.25", default-features=false, features=["jpeg","png","webp","tiff","gif","bmp"]}
 include_dir = "0.7"
 lru = "0.16"
@@ -36,7 +35,7 @@ serde = {version="1", features=["derive"]}
 serde_json = {version="1",features=["float_roundtrip"]}
 tempfile = "3"
 tokenizers = {version="0.22",default-features=false,features=["onig"]}
-tokio = {version="1",features=["full"]}
+tokio = {version="1",features=["rt-multi-thread","net","time","sync","macros"]}
 unicode-normalization = "0.1"
 wait-timeout = "0.2"
 uuid = {version="1",features=["v4"]}

@@ -2,7 +2,7 @@ use crate::{
     install,
     store::{array, reader, strv},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use plist::Value as P;
 use serde_json::{Value, json};
 use std::{
@@ -188,7 +188,7 @@ pub fn scan(lib: &Path) -> Result<Value> {
     }
     Ok(json!({"assets":assets,"excluded":excluded,"provider":"Photos.sqlite","version":"1"}))
 }
-pub fn snapshot(h: &Path, c: &Value) -> Result<Value> {
+pub fn snapshot(c: &Value) -> Result<Value> {
     let lib = c["photos_library"]
         .as_str()
         .map(PathBuf::from)
@@ -197,27 +197,7 @@ pub fn snapshot(h: &Path, c: &Value) -> Result<Value> {
                 .unwrap()
                 .join("Pictures/Photos Library.photoslibrary")
         });
-    if c["photos_provider"] != "osxphotos" {
-        match scan(&lib) {
-            Ok(v) => return Ok(v),
-            Err(e) if !c["photos_python"].is_string() => return Err(e),
-            _ => {}
-        }
-    }
-    let tmp = tempfile::tempdir_in(h)?;
-    let dest = tmp.path().join("snapshot.json");
-    let mut cmd = std::process::Command::new(
-        c["photos_python"]
-            .as_str()
-            .context("Configure photos_python")?,
-    );
-    cmd.args(["-c", include_str!("../native/photos_bridge.py")])
-        .arg(&dest);
-    if lib.exists() {
-        cmd.arg(lib);
-    }
-    ensure!(cmd.output()?.status.success(), "Photos fallback failed");
-    Ok(serde_json::from_slice(&fs::read(dest)?)?)
+    scan(&lib)
 }
 pub fn compare(h: &Path) -> Result<Value> {
     let c = install::settings(h)?;
