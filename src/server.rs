@@ -17,7 +17,10 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -111,7 +114,9 @@ pub struct App {
     store: Mutex<Store>,
     model: Mutex<QueryModel>,
     idle: u64,
+    exit: u64,
     permits: Arc<Semaphore>,
+    activity: Option<Arc<Activity>>,
 }
 type Shared = Arc<App>;
 pub fn canonical(s: &str) -> Result<String> {
@@ -151,7 +156,13 @@ fn handle(app: Shared, path: &str, mut p: Value) -> Result<Response> {
     let model = || app.model.lock().unwrap_or_else(|e| e.into_inner());
     match path {
         "/api/status" => {
-            let mut v = store().status()?;
+            let mut v = {
+                let mut store = store();
+                let mut v = store.status()?;
+                v["index_loaded"] = json!(store.vectors_loaded());
+                v
+            };
+            v["idle_exit_seconds"] = json!(app.exit);
             v["device"] = json!(model::device_name());
             v["query_model_loaded"] = json!(model().loaded());
             v["query_model_idle_seconds"] = json!(app.idle);
@@ -172,9 +183,26 @@ fn handle(app: Shared, path: &str, mut p: Value) -> Result<Response> {
             let vector = if q.is_empty() {
                 None
             } else {
-                Some(model().query(q)?)
+                let mut m = model();
+                if !m.loaded() && !store().vectors_loaded() {
+                    std::thread::scope(|scope| -> Result<Vec<f32>> {
+                        let load = scope.spawn(|| store().refresh(true));
+                        let vector = m.query(q);
+                        load.join()
+                            .map_err(|_| anyhow::anyhow!("Index load failed"))??;
+                        vector
+                    })
+                    .map(Some)?
+                } else {
+                    Some(m.query(q)?)
+                }
             };
             let mut result = store().search(&p, vector.as_deref())?;
+            if vector.is_some()
+                && let Some(activity) = &app.activity
+            {
+                activity.used_index.store(true, Ordering::Relaxed);
+            }
             result["elapsed_ms"] = json!((start.elapsed().as_secs_f64() * 10000.).round() / 10.);
             Ok(Json(result).into_response())
         }
@@ -259,8 +287,10 @@ async fn api(
     } else {
         None
     };
+    let guard = s.activity.clone().map(RequestGuard::enter);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _guard = guard;
         handle(s, uri.path(), json!(map))
     })
     .await
@@ -273,28 +303,83 @@ async fn api(
         )
     })
 }
+fn release_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // A null zone asks the system allocator to reclaim pages from all zones.
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+struct Activity {
+    in_flight: AtomicUsize,
+    used_index: AtomicBool,
+    last_activity: Mutex<Instant>,
+}
+struct RequestGuard(Arc<Activity>);
+impl RequestGuard {
+    fn enter(activity: Arc<Activity>) -> Self {
+        activity.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self(activity)
+    }
+}
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        let mut last = self
+            .0
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Instant::now();
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+impl Activity {
+    async fn shutdown(self: Arc<Self>, seconds: u64, recycle: bool) {
+        let timeout = Duration::from_secs(seconds);
+        let poll = Duration::from_secs((seconds / 4).clamp(1, 30));
+        loop {
+            let delay = {
+                let last = self.last_activity.lock().unwrap_or_else(|e| e.into_inner());
+                if self.in_flight.load(Ordering::Relaxed) != 0
+                    || (recycle && !self.used_index.load(Ordering::Relaxed))
+                {
+                    poll
+                } else {
+                    timeout.saturating_sub(last.elapsed())
+                }
+            };
+            if delay.is_zero() {
+                return;
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+#[cfg(test)]
 pub fn router(home: PathBuf, idle: u64) -> Router {
+    routes(home, idle, 0, None)
+}
+fn routes(home: PathBuf, idle: u64, exit: u64, activity: Option<Arc<Activity>>) -> Router {
     let app = Arc::new(App {
         store: Mutex::new(Store::new(home)),
         model: Mutex::new(QueryModel::default()),
         idle,
+        exit,
         permits: Arc::new(Semaphore::new(4)),
-    });
-    let warm = app.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = warm
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .options();
+        activity,
     });
     let weak = Arc::downgrade(&app);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(idle.clamp(1, 30))).await;
+            tokio::time::sleep(Duration::from_secs((idle / 4).clamp(1, 30))).await;
             let Some(s) = weak.upgrade() else { break };
-            if let Ok(mut m) = s.model.try_lock() {
-                m.unload(idle)
+            let model = s.model.try_lock().is_ok_and(|mut m| m.unload(idle));
+            let store = s.store.try_lock().is_ok_and(|mut store| store.unload(idle));
+            if model || store {
+                release_memory();
             }
         }
     });
@@ -318,9 +403,78 @@ pub fn router(home: PathBuf, idle: u64) -> Router {
         .layer(middleware::from_fn(secure))
         .with_state(app)
 }
-pub async fn serve(home: PathBuf, port: u16, idle: u64) -> Result<()> {
+pub async fn serve(
+    home: PathBuf,
+    port: u16,
+    idle: u64,
+    exit: u64,
+    inherited_listener: bool,
+) -> Result<()> {
     ensure!(idle > 0);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    axum::serve(listener, router(home, idle)).await?;
-    Ok(())
+    let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+    let recycle = cfg!(target_os = "macos") && exit == 0;
+    let mut listener = if recycle && inherited_listener {
+        use std::os::fd::{AsFd, AsRawFd};
+        let socket = std::net::TcpListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        ensure!(socket.local_addr()? == addr.into(), "Invalid listener");
+        // Close the inherited copy before launching any helpers.
+        let null = std::fs::File::open("/dev/null")?;
+        ensure!(unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } >= 0);
+        socket
+    } else {
+        std::net::TcpListener::bind(addr)?
+    };
+    listener.set_nonblocking(true)?;
+    loop {
+        let socket = tokio::net::TcpListener::from_std(listener.try_clone()?)?;
+        let activity = Arc::new(Activity {
+            in_flight: AtomicUsize::new(0),
+            used_index: AtomicBool::new(false),
+            last_activity: Mutex::new(Instant::now()),
+        });
+        let tracker = activity.clone();
+        let app = routes(home.clone(), idle, exit, Some(activity.clone())).layer(
+            middleware::from_fn(move |req: Request, next: Next| {
+                let guard = RequestGuard::enter(tracker.clone());
+                async move {
+                    let _guard = guard;
+                    next.run(req).await
+                }
+            }),
+        );
+        let shutdown = async move {
+            if recycle {
+                activity.shutdown(idle, true).await;
+            } else if exit > 0 {
+                activity.shutdown(exit, false).await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        axum::serve(socket, app)
+            .with_graceful_shutdown(shutdown)
+            .await?;
+        if !recycle {
+            return Ok(());
+        }
+        // macOS keeps freed allocator regions resident. Preserve the listening
+        // socket across exec so new connections queue while the heap resets.
+        let fallback = listener.try_clone()?;
+        let exec_result = (|| -> Result<std::io::Error> {
+            use std::os::{fd::OwnedFd, unix::process::CommandExt};
+            let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+            if !args.iter().any(|a| a == "--inherited-listener") {
+                args.push("--inherited-listener".into());
+            }
+            Ok(std::process::Command::new(std::env::current_exe()?)
+                .args(args)
+                .stdin(OwnedFd::from(listener))
+                .exec())
+        })();
+        match exec_result {
+            Ok(err) => eprintln!("Findstill: idle reload skipped: {err}"),
+            Err(err) => eprintln!("Findstill: idle reload skipped: {err}"),
+        }
+        listener = fallback;
+    }
 }

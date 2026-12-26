@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 const RRF_K: usize = 60;
@@ -231,6 +231,7 @@ impl AssetRow {
 #[derive(Default)]
 pub struct Store {
     pub home: PathBuf,
+    last_used: Option<Instant>,
     rows: Vec<AssetRow>,
     options: axum::body::Bytes,
     unindexed: Vec<AssetRow>,
@@ -266,7 +267,7 @@ impl Store {
         Ok(serde_json::from_str(&s)?)
     }
     pub fn options(&mut self) -> Result<axum::body::Bytes> {
-        self.refresh()?;
+        self.refresh(false)?;
         Ok(self.options.clone())
     }
     fn build_options(&self) -> Result<axum::body::Bytes> {
@@ -364,26 +365,52 @@ impl Store {
         v["video"] = video;
         Ok(v)
     }
-    fn refresh(&mut self) -> Result<()> {
+    pub fn vectors_loaded(&self) -> bool {
+        !self.matrix.is_empty() || !self.frames.matrix.is_empty()
+    }
+    pub fn unload(&mut self, idle_seconds: u64) -> bool {
+        if self
+            .last_used
+            .is_some_and(|t| t.elapsed().as_secs() < idle_seconds)
+            || (self.last_used.is_none() && self.video.is_none())
+        {
+            return false;
+        }
+        *self = Self::new(std::mem::take(&mut self.home));
+        true
+    }
+    pub fn refresh(&mut self, vectors: bool) -> Result<()> {
+        self.last_used = Some(Instant::now());
         let sig = signature(&self.home.join("index.sqlite3"));
         let changed = self.sig != sig;
-        if changed {
+        let reload_rows = changed || (vectors && self.matrix.is_empty() && !self.rows.is_empty());
+        if reload_rows {
             self.options = Default::default();
-            self.rows.clear();
-            self.unindexed.clear();
-            self.ids.clear();
-            self.matrix.clear();
+            self.rows = Vec::new();
+            self.unindexed = Vec::new();
+            self.ids = HashMap::new();
+            self.matrix = Vec::new();
             if sig[0].is_some() {
                 let db = self.db()?;
-                let mut stmt = db.prepare("SELECT metadata,embedding FROM assets")?;
+                let sql = if vectors {
+                    "SELECT metadata,embedding FROM assets ORDER BY rowid"
+                } else {
+                    "SELECT metadata,typeof(embedding)<>'null' FROM assets ORDER BY rowid"
+                };
+                let mut stmt = db.prepare(sql)?;
                 let mut rows = stmt.query([])?;
                 while let Some(r) = rows.next()? {
                     let a = AssetRow::new(&serde_json::from_str(r.get_ref(0)?.as_str()?)?);
-                    if matches!(r.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+                    if vectors {
+                        if matches!(r.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+                            self.unindexed.push(a);
+                            continue;
+                        }
+                        add_vector(&mut self.matrix, r.get_ref(1)?.as_blob()?)?;
+                    } else if !r.get::<_, bool>(1)? {
                         self.unindexed.push(a);
                         continue;
                     }
-                    add_vector(&mut self.matrix, r.get_ref(1)?.as_blob()?)?;
                     self.ids.insert(a.uuid.clone(), self.rows.len());
                     self.rows.push(a);
                 }
@@ -396,20 +423,21 @@ impl Store {
         } else {
             self.video()?;
             if let Some(db) = self.video.as_ref() {
-                self.frames.refresh(vsig, db, &self.ids, changed)?
+                self.frames
+                    .refresh(vsig, db, &self.ids, reload_rows, vectors)?
             } else {
                 self.frames = Frames::default();
                 false
             }
         };
-        if changed || video_changed || self.options.is_empty() {
+        if reload_rows || video_changed || self.options.is_empty() {
             self.options = self.build_options()?;
         }
         self.sig = sig;
         Ok(())
     }
     pub fn search(&mut self, p: &Value, vector: Option<&[f32]>) -> Result<Value> {
-        self.refresh()?;
+        self.refresh(vector.is_some())?;
         let q = strv(p, "q").trim();
         let limit = p["limit"].as_u64().unwrap_or(60) as usize;
         let mut pool: Vec<_> = (0..self.rows.len()).collect();

@@ -119,13 +119,14 @@ impl Frames {
         db: &Connection,
         ids: &HashMap<String, usize>,
         remap: bool,
+        vectors: bool,
     ) -> Result<bool> {
         if remap {
             for f in &mut self.rows {
                 f.asset_idx = ids.get(&f.uuid).copied();
             }
         }
-        if self.sig == sig {
+        if self.sig == sig && (!vectors || !self.matrix.is_empty() || self.rows.is_empty()) {
             return Ok(false);
         }
         let last = self.rows.last().map_or(0, |x| x.id);
@@ -134,14 +135,22 @@ impl Frames {
             tx.query_row("SELECT count(*) FROM frames WHERE id<=?", [last], |r| {
                 r.get(0)
             })?;
-        if retained as usize != self.rows.len() {
+        if retained as usize != self.rows.len() || (vectors && self.matrix.is_empty()) {
             *self = Self::default()
         }
-        let mut stmt =
-            tx.prepare("SELECT id,uuid,t,embedding FROM frames WHERE id>? ORDER BY id")?;
+        if !vectors {
+            self.matrix = Vec::new();
+        }
+        let mut stmt = tx.prepare(if vectors {
+            "SELECT id,uuid,t,embedding FROM frames WHERE id>? ORDER BY id"
+        } else {
+            "SELECT id,uuid,t FROM frames WHERE id>? ORDER BY id"
+        })?;
         let mut rows = stmt.query([self.rows.last().map_or(0, |x| x.id)])?;
         while let Some(r) = rows.next()? {
-            add_vector(&mut self.matrix, r.get_ref(3)?.as_blob()?)?;
+            if vectors {
+                add_vector(&mut self.matrix, r.get_ref(3)?.as_blob()?)?;
+            }
             let uuid: String = r.get(1)?;
             self.rows.push(Frame {
                 id: r.get(0)?,

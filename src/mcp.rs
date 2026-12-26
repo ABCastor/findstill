@@ -51,33 +51,59 @@ impl Service {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
-        let spawned = std::process::Command::new(exe)
-            .args(["serve", "--port", &self.port.to_string()])
+        let mut command = std::process::Command::new(exe);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let spawned = command
+            .args([
+                "serve",
+                "--port",
+                &self.port.to_string(),
+                "--idle-exit-seconds",
+                "300",
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-        if spawned.is_err() {
+        let Ok(mut child) = spawned else {
             return false;
-        }
+        };
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if self
-                .client
-                .get(format!("{}/api/status", self.url))
-                .send()
-                .is_ok_and(|r| r.status().is_success())
-            {
+            if std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port)).is_ok() {
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         false
     }
+    fn send(
+        &self,
+        retry_transport: bool,
+        send: impl Fn() -> reqwest::Result<reqwest::blocking::Response>,
+    ) -> Result<reqwest::blocking::Response> {
+        let r = match send() {
+            Ok(resp) => resp,
+            Err(e) if e.is_connect() && self.ensure_running() => {
+                send().map_err(|_| anyhow::anyhow!("Findstill service unavailable"))?
+            }
+            Err(e) if retry_transport && (e.is_request() || e.is_body()) => {
+                let _ = self.ensure_running();
+                send().map_err(|_| anyhow::anyhow!("Findstill service unavailable"))?
+            }
+            Err(_) => anyhow::bail!("Findstill service unavailable"),
+        };
+        Ok(r)
+    }
     pub fn request(&self, path: &str, p: &Value) -> Result<Value> {
         let url = format!("{}/api/{path}", self.url);
+        let is_open = path.ends_with("/open");
         let send = || {
-            let req = if path.ends_with("/open") {
+            let req = if is_open {
                 self.client
                     .post(&url)
                     .header("x-media-search-client", "cli")
@@ -86,13 +112,7 @@ impl Service {
             };
             req.query(p).send()
         };
-        let r = match send() {
-            Ok(resp) => resp,
-            Err(e) if e.is_connect() && self.ensure_running() => {
-                send().map_err(|_| anyhow::anyhow!("Findstill service unavailable"))?
-            }
-            Err(_) => anyhow::bail!("Findstill service unavailable"),
-        };
+        let r = self.send(!is_open, send)?;
         ensure!(
             r.status().is_success(),
             "Local request failed ({})",
@@ -107,10 +127,9 @@ impl Service {
             None if edge > 512 => "preview".into(),
             _ => "thumbnail".into(),
         };
+        let url = format!("{}/api/assets/{id}/{part}", self.url);
         let b = self
-            .client
-            .get(format!("{}/api/assets/{id}/{part}", self.url))
-            .send()?
+            .send(true, || self.client.get(&url).send())?
             .error_for_status()?
             .bytes()?;
         Ok(STANDARD.encode(thumbnails::jpeg(image::load_from_memory(&b)?, edge)?))
@@ -188,6 +207,8 @@ impl Service {
                         | "video"
                         | "query_model_loaded"
                         | "query_model_idle_seconds"
+                        | "index_loaded"
+                        | "idle_exit_seconds"
                 )
             })
         }

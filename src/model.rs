@@ -349,6 +349,23 @@ pub fn pixels(path: &Path) -> Result<Vec<f32>> {
     }
     Ok(v)
 }
+// Tokio blocking workers outlive each query. Drain temporary Metal objects
+// on the thread that creates them, including on early returns.
+#[cfg(target_os = "macos")]
+struct AutoreleasePool(*mut std::ffi::c_void);
+#[cfg(target_os = "macos")]
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+#[cfg(target_os = "macos")]
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        // The guard stays on the creating thread and owns exactly one push.
+        unsafe { objc_autoreleasePoolPop(self.0) }
+    }
+}
 pub struct QueryModel {
     model: Option<Text>,
     cache: LruCache<String, Vec<f32>>,
@@ -367,16 +384,16 @@ impl QueryModel {
     pub fn loaded(&self) -> bool {
         self.model.is_some()
     }
-    pub fn unload(&mut self, seconds: u64) {
-        if self.last.elapsed().as_secs() >= seconds {
-            self.model = None
-        }
+    pub fn unload(&mut self, seconds: u64) -> bool {
+        self.last.elapsed().as_secs() >= seconds && self.model.take().is_some()
     }
     pub fn query(&mut self, q: &str) -> Result<Vec<f32>> {
         if let Some(v) = self.cache.get(q) {
             self.last = Instant::now();
             return Ok(v.clone());
         }
+        #[cfg(target_os = "macos")]
+        let _pool = AutoreleasePool(unsafe { objc_autoreleasePoolPush() });
         if self.model.is_none() {
             self.model = Some(Text::load()?)
         }

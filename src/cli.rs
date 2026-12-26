@@ -18,6 +18,10 @@ enum Cmd {
         port: Option<u16>,
         #[arg(long, default_value_t = 300)]
         model_idle_seconds: u64,
+        #[arg(long, default_value_t = 0)]
+        idle_exit_seconds: u64,
+        #[arg(long, hide = true)]
+        inherited_listener: bool,
     },
     Mcp,
     Status,
@@ -122,11 +126,13 @@ pub fn run() -> Result<()> {
     let resolved_url = cli
         .url
         .unwrap_or_else(|| format!("http://127.0.0.1:{default_port}"));
-    let service = || mcp::Service::new(&resolved_url);
+    let service = || mcp::Service::new(&resolved_url).map(mcp::Service::with_auto_start);
     let v = match cli.cmd {
         Cmd::Serve {
             port,
             model_idle_seconds,
+            idle_exit_seconds,
+            inherited_listener,
         } => {
             return tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
@@ -136,10 +142,22 @@ pub fn run() -> Result<()> {
                     h,
                     port.unwrap_or(default_port),
                     model_idle_seconds,
+                    idle_exit_seconds,
+                    inherited_listener,
                 ));
         }
-        Cmd::Mcp => return mcp::run(&service()?.with_auto_start()),
-        Cmd::Status => service()?.request("status", &json!({}))?,
+        Cmd::Mcp => return mcp::run(&service()?),
+        Cmd::Status => match mcp::Service::new(&resolved_url)?.request("status", &json!({})) {
+            Ok(v) => v,
+            Err(_) => {
+                let mut v = Store::new(h).status()?;
+                v["server_running"] = json!(false);
+                v["index_loaded"] = json!(false);
+                v["query_model_loaded"] = json!(false);
+                v["device"] = json!(model::device_name());
+                v
+            }
+        },
         Cmd::Options => service()?.request("options", &json!({}))?,
         Cmd::PrepareModel => {
             model::cache(true)?;

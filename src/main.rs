@@ -76,6 +76,67 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn lazy_vectors_and_reload() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fixture(tmp.path())?;
+        let mut store = store::Store::new(tmp.path().into());
+        store.options()?;
+        assert!(!store.vectors_loaded());
+        store.search(&json!({"q":""}), None)?;
+        store.status()?;
+        assert!(!store.vectors_loaded());
+        let params = json!({"q":"beach"});
+        let first = store.search(&params, Some(&vector(1)))?;
+        assert!(store.vectors_loaded());
+        assert!(!store.unload(300));
+        assert!(store.unload(0));
+        assert!(!store.vectors_loaded());
+        assert_eq!(first, store.search(&params, Some(&vector(1)))?);
+        assert!(store.vectors_loaded());
+        Ok(())
+    }
+    #[test]
+    fn vectors_reload_across_concurrent_writes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fixture(tmp.path())?;
+        let mut store = store::Store::new(tmp.path().into());
+        store.search(&json!({"q":""}), None)?;
+        assert!(!store.vectors_loaded());
+        let third = "00000000-0000-4000-8000-000000000003";
+        let d = indexer::writer(tmp.path(), false)?;
+        d.execute("DELETE FROM assets WHERE uuid=?", [OTHER])?;
+        insert(&d, third, "image", 5)?;
+        let res = store.search(&json!({"q":"third"}), Some(&vector(5)))?;
+        assert!(store.vectors_loaded());
+        assert_eq!(res["total"], 2);
+        assert_eq!(res["results"][0]["uuid"], third);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn idle_exit_after_requests_stop() -> Result<()> {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir()?;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port();
+        let server = tokio::spawn(server::serve(tmp.path().into(), port, 300, 2, false));
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let status: Value = client
+                .get(format!("http://127.0.0.1:{port}/api/status"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(status["idle_exit_seconds"], 2);
+            assert_eq!(status["index_loaded"], false);
+        }
+        tokio::time::timeout(Duration::from_secs(6), server).await???;
+        Ok(())
+    }
+    #[test]
     fn normalize_dedupe_language() {
         assert_eq!(model::normalize(vec![3., 4.]), vec![0.6, 0.8]);
         assert_eq!(

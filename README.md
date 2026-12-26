@@ -6,6 +6,8 @@ It embeds your local photo previews and sampled video frames on your Mac with Go
 
 [![Checks](https://github.com/Anneo22/findstill/actions/workflows/checks.yml/badge.svg)](https://github.com/Anneo22/findstill/actions/workflows/checks.yml)
 
+<p><a href="https://github.com/Anneo22/findstill/releases/latest"><img src="docs/findstill-preview.webp" width="760" alt="Findstill demo: typing a scene description ranks a coastal bicycle first in under 2 ms, searching spoken and on-screen video text jumps to exact timestamps, and idle memory drops to 0 MB"></a><br><sub>30-second demo recorded live against a synthetic library. <a href="https://github.com/Anneo22/findstill/releases/latest">Watch or download the full 1080p60 MP4 with sound on GitHub Releases</a>.</sub></p>
+
 **Experimental, Apple Silicon macOS only.** Photo indexing reads locally available previews and video posters directly from `Photos.sqlite` without touching iCloud. Searching inside videos is opt-in because each unindexed video has to be fetched from iCloud once (see [Search inside videos](#search-inside-videos)). Findstill indexes one selected Apple Photos library; it does not crawl arbitrary folders on disk.
 
 ## Install
@@ -36,26 +38,29 @@ swiftc -O -target arm64-apple-macosx14.0 native/findstill-apple.swift -o native-
 ./target/release/findstill serve
 ```
 
-Substitute your actual library path if it differs. `findstill install` writes your library path and port into `~/Library/Application Support/MediaSearch/settings.json` and verifies the native Apple helper. `findstill serve` runs the local HTTP server and opens the gallery at [http://127.0.0.1:18473](http://127.0.0.1:18473). When you connect an AI chat through `findstill mcp`, the MCP server starts `findstill serve` automatically if it is not already listening on your configured port.
+Substitute your actual library path if it differs. `findstill install` writes your library path and port into `~/Library/Application Support/MediaSearch/settings.json` and verifies the native Apple helper. `findstill serve` runs the local HTTP server and opens the gallery at [http://127.0.0.1:18473](http://127.0.0.1:18473). When you run a CLI search or connect an AI chat through `findstill mcp`, Findstill starts `findstill serve --idle-exit-seconds 300` automatically if nothing is listening yet, then exits back to 0 MB of RAM after five minutes idle. `findstill status` reads the SQLite index directly when the server is stopped, so checking status never wakes the server.
 
 The first `findstill index` run downloads the pinned [SigLIP2 Base](https://huggingface.co/google/siglip2-base-patch16-224) weights into the local Hugging Face cache; search and later refreshes work offline. Run `findstill prepare-model` to fetch the weights without scanning Photos. Photo indexing never requests missing originals from iCloud, and display previews strip EXIF and location metadata.
 
-## Performance
+## Performance and memory
 
-Measured on an Apple Silicon Mac against a live library of 29,214 photos and 1,545 indexed videos (14,215 video frames, 4,938 speech and OCR segments, 140 warm queries via `python3 scripts/bench_search.py --rounds 5`):
+Measured on an Apple Silicon Mac against a live library of 29,214 photos and 1,545 indexed videos (14,215 video frames, 4,938 speech and OCR segments, 140 warm mixed queries at `limit=60` via `python3 scripts/bench_search.py --rounds 5`):
 
 | Metric | Measured |
 |---|---|
-| Warm search latency (median / p95) | 2.0 ms / 15.8 ms (server 1.4 ms / 14.6 ms) |
+| Warm search latency (median / p95 / max) | 1.4 ms / 8.9 ms / 10.5 ms (server 1.1 ms / 8.5 ms) |
 | Brand-new uncached semantic query (median) | 9.8 ms |
 | Cached filter options (`/api/options`, median) | 0.65 ms |
 | Metadata-filtered browse (median) | 0.63 ms |
-| Server startup to ready | 38 ms |
-| Warm server memory while model loaded (RSS) | 347 MB |
-| Idle memory after model unload (preloaded index, RSS) | 142 MB |
+| Cold wake to listening | ~10 ms |
+| Cold semantic search after idle (parallel model + matrix load) | ~500 ms |
+| Idle memory with CLI/MCP auto-exit (`--idle-exit-seconds 300`) | **0 MiB** (exits cleanly, wakes transparently) |
+| Idle memory while running persistently (`findstill serve`) | **6.9 MiB** (same PID, socket preserved) |
+| Browse-only memory (no vectors loaded) | 64 MiB |
+| Active search memory while query model and vectors are hot | ~911 MiB |
 | Direct `Photos.sqlite` metadata scan | 0.70 s |
 
-The text encoder reads only the active query rows from the SigLIP2 token table via `pread`, runs the transformer in F16 on Metal, and keeps the full-library index and facet counts in memory with automatic invalidation on SQLite writes. Run `python3 scripts/bench_search.py` against your own running service to measure your library.
+Findstill stays out of memory until you actually search. Starting `findstill serve` loads nothing up front (~7 to 12 MiB RSS), and browsing metadata or checking `findstill status` never loads the photo or video embedding matrices. On a semantic search, the text encoder reads only the active query rows from the SigLIP2 token table via `pread`, runs the transformer in F16 on Metal, and loads the embedding matrices in parallel with the weights. Once idle for five minutes, a persistent server drops the weights, tokenizer, and embedding matrices and preserves its listening socket across a clean process recycle so macOS reclaims physical pages down to 6.9 MiB with zero dropped connections. Servers auto-started by the CLI or MCP pass `--idle-exit-seconds 300` and exit completely to 0 MiB at rest. Run `python3 scripts/bench_search.py` against your own running service to measure your library.
 
 ## Search from the CLI or an agent
 
@@ -139,7 +144,7 @@ A [Codex / OpenAI plugin manifest](plugin/plugin.json), [Claude plugin](claude-p
 | `photo_filters` | Exact person and place names available as filters |
 | `photo_status` | Library coverage, video progress and index freshness |
 
-The MCP server talks only to the local service (`--url` or `FINDSTILL_URL` to override `http://127.0.0.1:18473`), starts it automatically if it is not listening yet, and never opens `Photos.sqlite` directly. Previews sent to a chat are small JPEGs with EXIF and GPS metadata stripped, though any image attached to a cloud chat leaves your Mac for that chat provider.
+The MCP server talks only to the local service (`--url` or `FINDSTILL_URL` to override `http://127.0.0.1:18473`), starts it automatically with `--idle-exit-seconds 300` if it is not listening yet, and never opens `Photos.sqlite` directly. Because Findstill has no cloud endpoint by design, it works with local stdio MCP clients (Claude Code, Claude Desktop, Codex, Cursor) and does not connect to cloud-only ChatGPT web plugins that require a public HTTPS server. Previews sent to a chat are small JPEGs with EXIF and GPS metadata stripped, though any image attached to a cloud chat leaves your Mac for that chat provider.
 
 ## Search from Raycast
 
@@ -165,7 +170,7 @@ Runs Apple Vision OCR on a local image and prints raw text lines, bounding boxes
 
 Small objects and tiny handwriting can disappear in low-resolution previews. Static screenshots do not have a separate OCR index. Without video search enabled, videos match only on their poster frame. Single-word queries interleave video text matches with visual matches; multi-word phrases spoken or shown verbatim rank first. Set `MEDIA_SEARCH_DEVICE=cpu` to disable Metal and force CPU inference.
 
-The query model unloads automatically after five minutes without a semantic search, checked every 30 seconds. Active searches finish before release, and the next query reloads cached weights on demand. Metadata browsing, thumbnails, transcripts and status checks do not wake the model. `/api/status` reports `query_model_loaded` and `query_model_idle_seconds`.
+The query model and in-memory embedding matrices unload automatically after five minutes without a search (configurable via `--model-idle-seconds`, or full process exit via `--idle-exit-seconds`). Active requests finish before release, and the next query reloads cached weights and vectors in parallel. Metadata browsing, thumbnails, transcripts and status checks do not wake the query model or load vectors. `/api/status` reports `query_model_loaded`, `index_loaded`, `query_model_idle_seconds` and `idle_exit_seconds`.
 
 Indexes (`index.sqlite3`, `video-index.sqlite3`), settings, frame thumbnails, stripped display previews and logs stay in `~/Library/Application Support/MediaSearch`. Set `MEDIA_SEARCH_HOME` to use a different directory. Model weights live in `~/.cache/huggingface`. Hidden and trashed Photos items are excluded. Failed refreshes leave the previous index intact and flag staleness. Findstill opens `Photos.sqlite` read-only and never writes to your Photos library.
 
