@@ -1,17 +1,17 @@
 {
   "name": "findstill",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Fast local Apple Photos search by picture, speech, and on-screen video text, with a web gallery, JSON CLI, and MCP server.",
+  "description": "Fast local Apple Photos search by picture, photo OCR, speech, and on-screen video text on Apple Silicon Macs. Web gallery, CLI, Raycast, and MCP server.",
   "license": "Apache-2.0",
-  "author": "Anneo22",
-  "homepage": "https://github.com/Anneo22/findstill",
+  "author": "Castor <https://abcastor.com>",
+  "homepage": "https://abcastor.com/works/findstill/",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Anneo22/findstill.git"
+    "url": "git+https://github.com/ABCastor/findstill.git"
   },
   "bugs": {
-    "url": "https://github.com/Anneo22/findstill/issues"
+    "url": "https://github.com/ABCastor/findstill/issues"
   },
   "os": [
     "darwin"
@@ -25,6 +25,7 @@
     "semantic-search",
     "siglip2",
     "video-search",
+    "ocr",
     "mcp",
     "mcp-server",
     "model-context-protocol",
@@ -33,7 +34,7 @@
     "cli",
     "rust"
   ],
-  "mcpName": "io.github.Anneo22/findstill",
+  "mcpName": "io.github.ABCastor/findstill",
   "bin": {
     "findstill": "bin/findstill.js",
     "findstill-mcp": "bin/findstill-mcp.js",

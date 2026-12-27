@@ -694,6 +694,12 @@ html:not([data-theme-choice="light"]):not([data-theme-choice="dark"]) .theme-ico
   transition: background-color var(--m-fast) var(--m-ease), border-color var(--m-fast) var(--m-ease);
 }
 .filter-chip:hover { background: var(--wash); border-color: var(--edge); }
+.filter-chip .chip-label {
+  max-width: min(320px, 68vw);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .filter-chip .chip-x { color: var(--faint); font-weight: 600; }
 .filter-chip.reset-chip {
   border-color: transparent;
@@ -712,6 +718,10 @@ html:not([data-theme-choice="light"]):not([data-theme-choice="dark"]) .theme-ico
   grid-template-columns: repeat(auto-fill, minmax(224px, 1fr));
   gap: 20px 16px;
   padding: 2px;
+  /* Moving tiles stack among themselves, and a tile changing place never drags the scroll with it. */
+  position: relative;
+  isolation: isolate;
+  overflow-anchor: none;
   transition: opacity var(--m-fast) var(--m-ease);
 }
 .gallery.is-compact {
@@ -731,22 +741,7 @@ html:not([data-theme-choice="light"]):not([data-theme-choice="dark"]) .theme-ico
   text-align: left;
   border-radius: var(--r-thumb);
   min-width: 0;
-  content-visibility: auto;
-  contain-intrinsic-size: 240px 218px;
 }
-.photo-tile.is-entering {
-  animation: tile-in 170ms var(--m-ease) both;
-}
-.photo-tile.is-entering:nth-child(2) { animation-delay: 24ms; }
-.photo-tile.is-entering:nth-child(3) { animation-delay: 48ms; }
-.photo-tile.is-entering:nth-child(4) { animation-delay: 72ms; }
-.photo-tile.is-entering:nth-child(5) { animation-delay: 96ms; }
-.photo-tile.is-entering:nth-child(6) { animation-delay: 120ms; }
-@keyframes tile-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
 .photo-frame {
   position: relative;
   display: flex;
@@ -1153,7 +1148,12 @@ html:not([data-theme-choice="light"]):not([data-theme-choice="dark"]) .theme-ico
   background: linear-gradient(to bottom, transparent, var(--surface));
   pointer-events: none;
 }
-.open-button { width: 100%; min-height: 44px; }
+.detail-buttons { display: flex; gap: 8px; }
+.detail-buttons > button { min-height: 44px; padding-inline: 16px; }
+.open-button { flex: 1 1 auto; min-width: 0; }
+.open-button svg { flex: none; }
+.open-button span { overflow: hidden; text-overflow: ellipsis; }
+.similar-button { flex: none; }
 .detail-note {
   margin-top: 8px;
   font-size: 12px;

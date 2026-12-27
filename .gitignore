@@ -3,6 +3,7 @@ target/
 native-bin/
 node_modules/
 *.tgz
+findstill-plugin.zip
 dist/
 __pycache__/
 .pytest_cache/

@@ -159,12 +159,22 @@ fn analyze(
     let frames = array(&result["frames"]);
     ensure!(!frames.is_empty() && frames.len() == array(&result["pages"]).len());
     let mut vectors = vec![];
-    for chunk in frames.chunks(16) {
-        let imgs = chunk
+    let decode = |chunk: &[Value]| {
+        chunk
             .par_iter()
             .map(|f| model::pixels(Path::new(strv(f, "path"))))
-            .collect::<Result<Vec<_>>>()?;
-        vectors.extend(model.images(&imgs)?)
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut chunks = frames.chunks(16);
+    let mut images = decode(chunks.next().context("No video frames")?)?;
+    loop {
+        let next = chunks.next().unwrap_or_default();
+        let (batch, prepared) = rayon::join(|| model.images(&images), || decode(next));
+        vectors.extend(batch?);
+        if next.is_empty() {
+            break;
+        }
+        images = prepared?;
     }
     let keep = dedupe(&vectors, o["duplicate"].as_f64().unwrap() as f32);
     let root = h.join("video-frames");
@@ -311,6 +321,8 @@ pub fn index(h: &Path, limit: Option<usize>, ids: &[String], retry: bool) -> Res
                 &db,
                 json!({"paused":"low disk: free space below the configured floor"}),
             )?;
+            drop(db);
+            crate::vectors::refresh(h)?;
             return Ok(json!({"paused":"low disk","done":done,"failed":failed}));
         }
         if model.is_none() {
@@ -328,5 +340,7 @@ pub fn index(h: &Path, limit: Option<usize>, ids: &[String], retry: bool) -> Res
         )?;
     }
     state(&db, json!({"finished_at":now()}))?;
+    drop(db);
+    crate::vectors::refresh(h)?;
     Ok(json!({"done":done,"failed":failed}))
 }

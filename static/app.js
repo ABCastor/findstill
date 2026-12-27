@@ -29,6 +29,8 @@ const state = {
   dateFrom: '',
   dateTo: '',
   datePreset: '',
+  similar: '',
+  similarLabel: '',
   density: loadSetting('findstill-density', 'comfortable'),
   railCollapsed: loadSetting('findstill-rail', 'open') === 'collapsed',
   showAllPeople: false,
@@ -49,6 +51,10 @@ let selectedAsset = null;
 let activeTile = null;
 let lastIndexCount;
 let hasLoadedOnce = false;
+
+const GLIDE = { duration: 420, easing: 'cubic-bezier(.45,0,.55,1)' };
+const SURFACE = { duration: 360, easing: 'cubic-bezier(.22,1,.36,1)', fill: 'backwards' };
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 function loadSetting(key, fallback) {
   try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
@@ -105,6 +111,17 @@ async function request(url, options = {}) {
     throw new Error(typeof payload?.detail === 'string' ? payload.detail : 'The local service could not finish this request.');
   }
   return payload;
+}
+
+// A still photo's matching text has no time, so every label treats the time as optional.
+function momentLabel(moment) {
+  return [moment.time_label, MOMENT_KIND[moment.kind] || moment.kind].filter(Boolean).join(' · ');
+}
+
+function stageLabel(asset) {
+  if (asset.moment?.time_label) return `Frame at ${asset.moment.time_label}`;
+  if (asset.moment?.kind === 'on_screen') return 'Text on photo';
+  return asset.media_type === 'video' ? 'Video poster' : 'Local preview';
 }
 
 function errorText(error) {
@@ -211,6 +228,7 @@ function syncViewControls() {
 
 function renderActiveChips() {
   const chips = [];
+  if (state.similar) chips.push({ label: `Similar to ${state.similarLabel}`, clear: () => { clearSimilar(); search({ animate: true }); } });
   if (state.person) chips.push({ label: state.person, clear: () => { state.person = ''; renderFacets(); search({ animate: true }); } });
   if (state.place) chips.push({ label: state.place, clear: () => { state.place = ''; renderFacets(); search({ animate: true }); } });
   if (state.dateFrom || state.dateTo) {
@@ -230,6 +248,7 @@ function renderActiveChips() {
     btn.type = 'button';
     btn.className = 'filter-chip';
     const text = document.createElement('span');
+    text.className = 'chip-label';
     text.textContent = item.label;
     const x = document.createElement('span');
     x.className = 'chip-x';
@@ -354,61 +373,69 @@ function showSkeletons() {
   }
 }
 
-function assetTile(asset, index, animate) {
+function createTile(uuid) {
   const tile = document.createElement('button');
   tile.type = 'button';
   tile.className = 'photo-tile';
-  if (animate && index < 6) {
-    tile.classList.add('is-entering');
-  }
-  if (selectedAsset && selectedAsset.uuid === asset.uuid) {
-    tile.classList.add('is-selected');
-  }
-  tile.dataset.id = asset.uuid;
-  const dateLabel = readableDate(asset.date);
-  tile.setAttribute('aria-label', `Inspect ${asset.media_type === 'video' ? 'video' : 'photo'} from ${dateLabel}${asset.place ? `, ${asset.place}` : ''}`);
+  tile.dataset.id = uuid;
 
   const frame = document.createElement('span');
   frame.className = 'photo-frame';
-
   const image = document.createElement('img');
   image.alt = '';
-  image.loading = index < 12 ? 'eager' : 'lazy';
   image.decoding = 'async';
-
   const unavailable = document.createElement('span');
   unavailable.className = 'preview-unavailable';
   unavailable.textContent = 'Preview unavailable';
   unavailable.hidden = true;
-
   image.addEventListener('error', () => { image.hidden = true; unavailable.hidden = false; });
-  const thumb = localAssetUrl(asset.thumbnail_url);
-  if (thumb) image.src = thumb;
-  else { image.hidden = true; unavailable.hidden = false; }
-  frame.append(image, unavailable);
-
-  if (asset.media_type === 'video') {
-    const badge = document.createElement('span');
-    badge.className = `media-badge${asset.moment?.kind ? ` kind-${asset.moment.kind}` : ''}`;
-    badge.append(momentIconSvg(asset.moment?.kind || 'video'));
-    const label = document.createElement('span');
-    if (asset.moment) {
-      label.textContent = `${asset.moment.time_label} · ${MOMENT_KIND[asset.moment.kind] || asset.moment.kind}`;
-    } else {
-      label.textContent = formatDuration(asset.duration) || 'Video';
-    }
-    badge.append(label);
-    frame.append(badge);
-  }
+  const badge = document.createElement('span');
+  badge.className = 'media-badge';
+  badge.hidden = true;
+  frame.append(image, unavailable, badge);
 
   const caption = document.createElement('span');
   caption.className = 'photo-caption';
-
   const primary = document.createElement('span');
   primary.className = 'photo-primary';
   const secondary = document.createElement('span');
   secondary.className = 'photo-secondary';
+  caption.append(primary, secondary);
 
+  tile.append(frame, caption);
+  // The tile outlives a search, so its place in the results is looked up when it is pressed.
+  tile.addEventListener('click', () => openDetailAt(currentResults.findIndex((item) => item.uuid === uuid), tile));
+  return tile;
+}
+
+function updateTile(tile, asset, index) {
+  const isVideo = asset.media_type === 'video';
+  const dateLabel = readableDate(asset.date);
+  tile.classList.toggle('is-selected', selectedAsset?.uuid === asset.uuid);
+  tile.setAttribute('aria-label', `Inspect ${isVideo ? 'video' : 'photo'} from ${dateLabel}${asset.place ? `, ${asset.place}` : ''}`);
+
+  const image = tile.querySelector('img');
+  const thumb = localAssetUrl(asset.thumbnail_url);
+  image.loading = index < 12 ? 'eager' : 'lazy';
+  // An unchanged picture is left alone; one that failed before gets another try.
+  if (!thumb || image.hidden || image.getAttribute('src') !== thumb) {
+    image.hidden = !thumb;
+    tile.querySelector('.preview-unavailable').hidden = Boolean(thumb);
+    if (thumb) image.src = thumb;
+    else image.removeAttribute('src');
+  }
+
+  const badge = tile.querySelector('.media-badge');
+  badge.hidden = !isVideo && !asset.moment;
+  badge.className = `media-badge${asset.moment?.kind ? ` kind-${asset.moment.kind}` : ''}`;
+  if (!badge.hidden) {
+    const label = document.createElement('span');
+    label.textContent = asset.moment ? momentLabel(asset.moment) : (formatDuration(asset.duration) || 'Video');
+    badge.replaceChildren(momentIconSvg(asset.moment?.kind || 'video'), label);
+  }
+
+  const primary = tile.querySelector('.photo-primary');
+  const secondary = tile.querySelector('.photo-secondary');
   if (asset.moment?.snippet) {
     primary.textContent = `“${asset.moment.snippet}”`;
     secondary.textContent = [dateLabel, asset.place].filter(Boolean).join(' · ');
@@ -417,17 +444,127 @@ function assetTile(asset, index, animate) {
     const people = visiblePersons(asset.persons).join(', ');
     secondary.textContent = asset.place ? [dateLabel, people].filter(Boolean).join(' · ') : (people || asset.filename || '');
   }
+}
 
-  caption.append(primary, secondary);
-  tile.append(frame, caption);
-  tile.addEventListener('click', () => openDetailAt(index, tile));
-  return tile;
+/** Puts the current results in the grid, keeping the tile of every asset that is still there. */
+function renderTiles() {
+  const existing = new Map([...gallery.querySelectorAll('.photo-tile')].map((tile) => [tile.dataset.id, tile]));
+  const tiles = currentResults.map((asset, index) => {
+    const tile = existing.get(asset.uuid) || createTile(asset.uuid);
+    existing.delete(asset.uuid);
+    updateTile(tile, asset, index);
+    return tile;
+  });
+  const keep = new Set(tiles);
+  for (const child of [...gallery.children]) if (!keep.has(child)) child.remove();
+  tiles.forEach((tile, index) => {
+    const occupant = gallery.children[index] || null;
+    if (occupant === tile) return;
+    // moveBefore, where the browser has it, also keeps focus and the decoded picture.
+    if (tile.parentNode === gallery && gallery.moveBefore) gallery.moveBefore(tile, occupant);
+    else gallery.insertBefore(tile, occupant);
+  });
+}
+
+function scrollOffset() {
+  return byId('work').scrollTop + window.scrollY;
+}
+
+/**
+ * Runs `update`, then plays the change of order: a tile that was in sight glides from where it was to where it is now,
+ * and one that was not rises on top. Nothing is written to a tile's own style, so a finished or cancelled motion leaves
+ * nothing behind. A motion in progress whose destination still stands carries on; any other restarts from where it is seen.
+ */
+function reorderTiles(update) {
+  const tilesInGrid = () => [...gallery.querySelectorAll('.photo-tile')];
+  const stop = (tile) => tile.getAnimations().forEach((animation) => animation.cancel());
+  if (reducedMotion.matches) {
+    tilesInGrid().forEach(stop);
+    update();
+    return;
+  }
+
+  // Within one row of the window counts as in sight, so a tile can glide in over the edge.
+  const inSight = (top, height) => top + height > -height && top < window.innerHeight + height;
+  const origin = gallery.getBoundingClientRect();
+  const scrolled = scrollOffset();
+  const first = new Map();
+  for (const tile of tilesInGrid()) {
+    const seen = tile.getBoundingClientRect();
+    const moving = tile.getAnimations().length > 0;
+    first.set(tile, {
+      left: tile.offsetLeft,
+      top: tile.offsetTop,
+      x: seen.left - origin.left + seen.width / 2,
+      y: seen.top - origin.top + seen.height / 2,
+      scale: moving ? seen.width / tile.offsetWidth : 1,
+      opacity: moving ? Number(getComputedStyle(tile).opacity) : 1,
+      inSight: inSight(seen.top, seen.height),
+    });
+  }
+
+  update();
+
+  // Offsets ignore transforms, so the destination reads true while a tile is still moving.
+  const galleryTop = gallery.getBoundingClientRect().top;
+  const scrollShift = scrollOffset() - scrolled;
+  const last = tilesInGrid().map((tile) => ({
+    tile, left: tile.offsetLeft, top: tile.offsetTop, width: tile.offsetWidth, height: tile.offsetHeight,
+  }));
+  const kept = new Set(last.map(({ tile }) => tile));
+  for (const tile of first.keys()) if (!kept.has(tile)) stop(tile);
+
+  let surfaced = 0;
+  last.forEach(({ tile, left, top, width, height }, rank) => {
+    const from = first.get(tile);
+    if (from?.inSight) {
+      if (from.left === left && from.top === top && scrollShift === 0) return;
+      stop(tile);
+      const dx = from.x - (left + width / 2);
+      const dy = from.y - (top + height / 2) + scrollShift;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && from.opacity === 1) return;
+      const layer = { zIndex: 1, backgroundColor: 'var(--paper)' };
+      tile.animate([
+        { ...layer, opacity: from.opacity, transform: `translate(${dx}px, ${dy}px) scale(${from.scale})` },
+        { ...layer, opacity: 1, transform: 'none' },
+      ], GLIDE);
+      return;
+    }
+    stop(tile);
+    if (!inSight(galleryTop + top, height)) return;
+    // Higher ranks sit higher, and every surfacing tile sits above the gliding ones.
+    const layer = { zIndex: 1 + last.length - rank, backgroundColor: 'var(--paper)' };
+    tile.animate([
+      { ...layer, opacity: 0, transform: 'translateY(18px) scale(0.965)' },
+      { ...layer, opacity: 1, transform: 'none' },
+    ], { ...SURFACE, delay: Math.min(surfaced * 16, 160) });
+    surfaced += 1;
+  });
 }
 
 function setView(view) {
   state.view = view;
   closeDrawer();
   search({ animate: true });
+}
+
+function clearSimilar() {
+  state.similar = '';
+  state.similarLabel = '';
+}
+
+function findSimilar() {
+  if (!selectedAsset) return;
+  clearTimeout(liveTimer);
+  state.similar = selectedAsset.uuid;
+  state.similarLabel = selectedAsset.place || selectedAsset.filename || 'selected item';
+  queryInput.value = '';
+  // On a narrow window the inspector covers the grid it is about to rearrange.
+  if (window.innerWidth <= 900) {
+    closeDetail();
+    byId('results').focus({ preventScroll: true });
+  }
+  search({ animate: true, toTop: true });
 }
 
 function clearDates() {
@@ -467,7 +604,11 @@ function applyDatePreset(range) {
   search({ animate: true });
 }
 
-async function search({ animate = false } = {}) {
+async function search({ animate = false, toTop = false } = {}) {
+  const q = queryInput.value.trim();
+  // Words and a reference picture are two ways to ask; typing replaces the picture.
+  if (q) clearSimilar();
+  const similar = state.similar;
   syncViewControls();
   searchController?.abort();
   searchController = new AbortController();
@@ -489,8 +630,8 @@ async function search({ animate = false } = {}) {
   }
 
   const params = new URLSearchParams();
-  const q = queryInput.value.trim();
   if (q) params.set('q', q);
+  if (similar) params.set('similar', similar);
   if (state.view === 'image' || state.view === 'video') params.set('media_type', state.view);
   if (state.view === 'transcripts') {
     params.set('media_type', 'video');
@@ -502,7 +643,7 @@ async function search({ animate = false } = {}) {
   if (state.dateTo) params.set('date_to', state.dateTo);
   params.set('limit', '60');
 
-  byId('view-title').textContent = q ? 'Matches' : (VIEW_TITLE[state.view] || 'Library');
+  byId('view-title').textContent = similar ? 'Similar' : q ? 'Matches' : (VIEW_TITLE[state.view] || 'Library');
   searchBtn.classList.add('is-busy');
   gallery.setAttribute('aria-busy', 'true');
 
@@ -519,25 +660,31 @@ async function search({ animate = false } = {}) {
     if (revision !== searchRevision) return;
     hasLoadedOnce = true;
     currentResults = Array.isArray(payload.results) ? payload.results : [];
-    const shouldAnimate = animate && hasLoadedOnce;
-    gallery.replaceChildren(...currentResults.map((asset, i) => assetTile(asset, i, shouldAnimate)));
+    const update = () => {
+      renderTiles();
+      if (toTop) {
+        byId('work').scrollTop = 0;
+        window.scrollTo(0, 0);
+      }
+    };
+    if (animate) reorderTiles(update);
+    else update();
 
     const total = Number.isFinite(payload.total) ? payload.total : currentResults.length;
     const elapsed = formatElapsed(payload.elapsed_ms);
-    byId('results-summary').textContent = q
+    byId('results-summary').textContent = q || similar
       ? `${countFormat.format(currentResults.length)} of ${countFormat.format(total)} matches${elapsed ? ` · ${elapsed}` : ''}`
       : `${countFormat.format(currentResults.length)} of ${countFormat.format(total)} items${elapsed ? ` · ${elapsed}` : ''}`;
 
     byId('empty-state').hidden = currentResults.length > 0;
-    byId('empty-title').textContent = lastIndexCount === 0 ? 'Index is getting started' : 'No matching moments';
+    byId('empty-title').textContent = lastIndexCount === 0 ? 'Index is getting started' : (similar ? 'Nothing similar found' : 'No matching moments');
     byId('empty-description').textContent = lastIndexCount === 0
       ? 'Photos appear as local previews finish indexing.'
-      : 'Try a broader description or clear a filter.';
+      : (similar ? 'Clear a filter, or start from another photo or video.' : 'Try a broader description or clear a filter.');
 
     if (selectedAsset) {
-      const idx = currentResults.findIndex((item) => item.uuid === selectedAsset.uuid);
-      selectedIndex = idx;
-      if (idx >= 0) updateSelectionRing();
+      selectedIndex = currentResults.findIndex((item) => item.uuid === selectedAsset.uuid);
+      syncSteppers();
     }
   } catch (error) {
     if (error.name === 'AbortError' || revision !== searchRevision) return;
@@ -618,9 +765,10 @@ function renderDetail(asset) {
   const dateLabel = readableDate(asset.date);
   byId('detail-title').textContent = asset.place || dateLabel || asset.filename || 'Details';
   const isMoment = Boolean(asset.moment);
+  const momentTime = asset.moment?.time_label || '';
   setStagePreview(
     asset.moment?.frame_url || asset.preview_url || asset.thumbnail_url,
-    isMoment ? `Frame at ${asset.moment.time_label}` : (asset.media_type === 'video' ? 'Video poster' : 'Local preview'),
+    stageLabel(asset),
     `Preview of ${asset.place || asset.filename || 'selected item'}`
   );
 
@@ -630,7 +778,8 @@ function renderDetail(asset) {
     const kindEl = byId('moment-callout-kind');
     kindEl.textContent = MOMENT_KIND[asset.moment.kind] || asset.moment.kind;
     kindEl.className = `moment-pill kind-${asset.moment.kind || 'seen'}`;
-    byId('moment-callout-time').textContent = `at ${asset.moment.time_label}`;
+    byId('moment-callout-time').textContent = momentTime ? `at ${momentTime}` : '';
+    byId('moment-callout-time').hidden = !momentTime;
     const snip = byId('moment-callout-snippet');
     if (asset.moment.snippet) {
       snip.textContent = `“${asset.moment.snippet}”`;
@@ -665,12 +814,17 @@ function renderDetail(asset) {
   }
   byId('detail-metadata').replaceChildren(...pairs);
 
-  byId('detail-scope').textContent = isMoment
-    ? `Photos opens videos at 0:00; scrub to ${asset.moment.time_label}.`
+  byId('detail-scope').textContent = momentTime
+    ? `Photos opens videos at 0:00; scrub to ${momentTime}.`
     : 'Opens the exact original in Apple Photos.';
 
+  syncSteppers();
+}
+
+// With the inspected item outside the results, "next" enters them at the first, as the arrow key does.
+function syncSteppers() {
   const hasPrev = selectedIndex > 0;
-  const hasNext = selectedIndex >= 0 && selectedIndex < currentResults.length - 1;
+  const hasNext = selectedIndex < currentResults.length - 1;
   byId('prev-asset').disabled = !hasPrev;
   byId('next-asset').disabled = !hasNext;
   byId('lb-prev').disabled = !hasPrev;
@@ -827,7 +981,7 @@ async function openPhotos() {
   lbButton.textContent = 'Opening…';
   byId('detail-error').hidden = true;
   try {
-    const time = selectedAsset.moment ? `?t=${encodeURIComponent(selectedAsset.moment.time)}` : '';
+    const time = Number.isFinite(selectedAsset.moment?.time) ? `?t=${encodeURIComponent(selectedAsset.moment.time)}` : '';
     const result = await request(`/api/assets/${encodeURIComponent(assetId)}/open${time}`, { method: 'POST' });
     if (result.ok !== true) throw new Error('Photos did not confirm the open request.');
     if (selectedAsset?.uuid === assetId && !detailPane.hidden) {
@@ -930,6 +1084,7 @@ function resetAll() {
   state.view = 'all';
   state.person = '';
   state.place = '';
+  clearSimilar();
   clearDates();
   renderFacets();
   search({ animate: true });
@@ -1019,7 +1174,7 @@ form.addEventListener('submit', (event) => {
 queryInput.addEventListener('input', () => {
   syncViewControls();
   clearTimeout(liveTimer);
-  liveTimer = setTimeout(() => search({ animate: false }), 160);
+  liveTimer = setTimeout(() => search({ animate: true }), 160);
 });
 clearQueryBtn.addEventListener('click', () => {
   queryInput.value = '';
@@ -1040,6 +1195,7 @@ byId('detail-stage-btn').addEventListener('click', openLightbox);
 byId('expand-lightbox').addEventListener('click', openLightbox);
 byId('open-photos').addEventListener('click', openPhotos);
 byId('lb-open').addEventListener('click', openPhotos);
+byId('similar-btn').addEventListener('click', findSimilar);
 byId('lb-close').addEventListener('click', () => lightbox.close());
 byId('lb-prev').addEventListener('click', () => { if (selectedIndex > 0) openDetailAt(selectedIndex - 1); });
 byId('lb-next').addEventListener('click', () => { if (selectedIndex < currentResults.length - 1) openDetailAt(selectedIndex + 1); });

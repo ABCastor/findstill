@@ -27,6 +27,17 @@ enum Cmd {
     Status,
     Options,
     PrepareModel,
+    Similar {
+        uuid: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    IndexOcr {
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value_t = 32)]
+        batch: usize,
+    },
     Search {
         #[arg(default_value = "")]
         query: String,
@@ -165,6 +176,11 @@ pub fn run() -> Result<()> {
             model::Vision::load(false)?;
             json!({"model":model::MODEL,"revision":model::REV,"cache_ready":true})
         }
+        Cmd::Similar { uuid, limit } => service()?.request(
+            "search",
+            &json!({"similar":server::canonical(&uuid)?,"limit":limit}),
+        )?,
+        Cmd::IndexOcr { limit, batch } => crate::ocr::index(&h, batch, limit)?,
         Cmd::Search {
             query,
             limit,

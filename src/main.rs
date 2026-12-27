@@ -4,10 +4,13 @@ mod indexer;
 mod install;
 mod mcp;
 mod model;
+mod ocr;
 mod photos;
 mod server;
 mod store;
 mod thumbnails;
+mod tokenizer;
+mod vectors;
 mod video;
 mod video_store;
 fn main() {
@@ -357,7 +360,10 @@ mod tests {
         );
         let tools = call("tools/list");
         let list = store::array(&tools["result"]["tools"]);
-        assert_eq!(list.len(), 7);
+        assert_eq!(list.len(), 8);
+        assert!(list.iter().any(
+            |t| t["name"] == "find_similar_photos" && t["annotations"]["readOnlyHint"] == true
+        ));
         for tool in list {
             assert_eq!(tool["annotations"].as_object().unwrap().len(), 4);
             let desc = store::strv(tool, "description").to_ascii_lowercase();
@@ -535,6 +541,115 @@ mod tests {
                 && path(3).exists()
                 && dir.join("unrelated.jpg").exists()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn photo_text_search_and_metadata_upgrade() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let db = Connection::open(home.join("index.sqlite3"))?;
+        db.execute_batch(store::SCHEMA)?;
+        insert(&db, OTHER, "image", 1)?;
+        let mut store = store::Store::new(home.into());
+        assert_eq!(store.status()?["ocr_indexed"], 0);
+        for term in ["cafe", "Test", "synthetic"] {
+            let result = store.search(&json!({"q":term}), None)?;
+            assert_eq!(result["results"][0]["uuid"], OTHER);
+        }
+        assert!(!db.table_exists(None, "photo_fts")?);
+        db.execute_batch(ocr::SCHEMA)?;
+        insert(&db, ID, "image", 0)?;
+        db.execute(
+            "INSERT INTO photo_texts VALUES(?,NULL,'Concert ticket for Zürich',NULL)",
+            [OTHER],
+        )?;
+        ocr::sync(&db)?;
+        assert_eq!(store.status()?["ocr_indexed"], 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&store.options()?)?["counts"]["with_text"],
+            0
+        );
+        assert_eq!(store.search(&json!({"has_text":"1"}), None)?["total"], 1);
+        let result = store.search(&json!({"q":"ticket for zurich"}), Some(&vector(0)))?;
+        let first = &result["results"][0];
+        assert_eq!(first["uuid"], OTHER);
+        assert_eq!(
+            first["moment"],
+            json!({"kind":"on_screen","time":null,"time_label":null,"snippet":"Concert ticket for Zürich"})
+        );
+        assert_eq!(
+            first["thumbnail_url"],
+            format!("/api/assets/{OTHER}/thumbnail")
+        );
+        assert!(first["poster_url"].is_null());
+        for term in ["cafe", "Test", "synthetic"] {
+            let result = store.search(&json!({"q":term}), None)?;
+            assert_eq!(result["results"].as_array().unwrap().len(), 2);
+            assert!(result["results"][0].get("moment").is_none());
+        }
+        db.execute(
+            "UPDATE assets SET fingerprint='changed' WHERE uuid=?",
+            [OTHER],
+        )?;
+        ocr::sync(&db)?;
+        assert_eq!(store.status()?["ocr_indexed"], 0);
+        assert_eq!(
+            store.search(&json!({"q":"ticket"}), None)?["results"],
+            json!([])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn similar_filtered_video_frames() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fixture(tmp.path())?;
+        let v = indexer::writer(tmp.path(), true)?;
+        v.execute(
+            "UPDATE frames SET embedding=?",
+            [bytemuck::cast_slice::<f32, u8>(&vector(0))],
+        )?;
+        let app = server::router(tmp.path().into(), 300);
+        let get = |url: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let res=get(&format!("/api/search?similar={OTHER}&media_type=video&person=Test&place=cafe&date_from=2025-01-01&date_to=2027-01-01&limit=1")).await?;
+        assert_eq!(res.status(), 200);
+        let result: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["results"][0]["uuid"], ID);
+        assert_eq!(result["results"][0]["moment"]["kind"], "seen");
+        assert_eq!(result["results"][0]["score"], 1.0);
+        assert_eq!(get("/api/search?similar=invalid").await?.status(), 422);
+        assert_eq!(
+            get(&format!("/api/search?similar={ID}&q=dog"))
+                .await?
+                .status(),
+            422
+        );
+        assert_eq!(
+            get("/api/search?similar=00000000-0000-4000-8000-000000000009")
+                .await?
+                .status(),
+            404
+        );
+        let result: Value = serde_json::from_slice(
+            &to_bytes(
+                get(&format!("/api/search?similar={OTHER}&person=missing"))
+                    .await?
+                    .into_body(),
+                65536,
+            )
+            .await?,
+        )?;
+        assert_eq!(result["total"], 0);
         Ok(())
     }
 }

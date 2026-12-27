@@ -75,3 +75,105 @@ fn cli_and_stdio_transcript() -> Result<()> {
     assert_eq!(answer["result"]["structuredContent"], data);
     Ok(())
 }
+
+#[test]
+fn similar_cli_mcp_and_process_exit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let db = Connection::open(home.join("index.sqlite3"))?;
+    db.execute_batch("CREATE TABLE assets(uuid TEXT PRIMARY KEY,metadata TEXT,embedding BLOB);CREATE TABLE state(key TEXT,value TEXT);ALTER TABLE assets ADD COLUMN error TEXT;")?;
+    let other = "00000000-0000-4000-8000-000000000004";
+    for u in [ID, other] {
+        let v = [1f32; 768];
+        db.execute(
+            "INSERT INTO assets VALUES(?,?,?,NULL)",
+            rusqlite::params![
+                u,
+                json!({"uuid":u,"media_type":"image"}).to_string(),
+                bytemuck::cast_slice::<_, u8>(&v)
+            ],
+        )?;
+    }
+    drop(db);
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let url = format!("http://127.0.0.1:{port}");
+    let command = || {
+        let mut c = Command::new(BIN);
+        c.env("MEDIA_SEARCH_HOME", home)
+            .env("FINDSTILL_URL", &url)
+            .env("HF_HUB_CACHE", home)
+            .env("HF_HUB_OFFLINE", "1");
+        c
+    };
+    let mut server = Server(
+        command()
+            .args([
+                "serve",
+                "--port",
+                &port.to_string(),
+                "--idle-exit-seconds",
+                "2",
+            ])
+            .spawn()?,
+    );
+    let start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        ensure!(start.elapsed() < Duration::from_secs(10) && server.0.try_wait()?.is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let cli = command().args(["similar", ID, "--limit", "1"]).output()?;
+    ensure!(cli.status.success());
+    let data: Value = serde_json::from_slice(&cli.stdout)?;
+    assert_eq!(data["total"], 1);
+    assert_eq!(data["results"][0]["uuid"], other);
+    let mut mcp = command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = mcp.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/list"})
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"find_similar_photos","arguments":{"uuid":ID,"preview_images":0}}})
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"search_photos","arguments":{"has_text":true,"preview_images":0}}})
+        )?;
+    }
+    let out = String::from_utf8(mcp.wait_with_output()?.stdout)?;
+    let mut lines = out.lines().map(serde_json::from_str::<Value>);
+    let tools = lines.next().unwrap()?;
+    assert_eq!(
+        tools["result"]["tools"][0]["inputSchema"]["properties"]["has_text"]["type"],
+        "boolean"
+    );
+    let answer = lines.next().unwrap()?;
+    assert_eq!(
+        answer["result"]["structuredContent"]["results"][0]["uuid"],
+        other
+    );
+    let filtered = lines.next().unwrap()?;
+    assert_eq!(filtered["result"]["isError"], false);
+    assert_eq!(filtered["result"]["structuredContent"]["total"], 0);
+    let status: Value = serde_json::from_slice(&command().arg("status").output()?.stdout)?;
+    assert_eq!(status["query_model_loaded"], false);
+    assert_eq!(status["ocr_indexed"], 0);
+    use wait_timeout::ChildExt;
+    ensure!(
+        server
+            .0
+            .wait_timeout(Duration::from_secs(9))?
+            .is_some_and(|s| s.success())
+    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    Ok(())
+}

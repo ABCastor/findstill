@@ -10,13 +10,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+      - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - name: Verify Swift 6.2+ and compile unified Apple Swift helper
         run: |
           swiftc --version
-          python3 -c 'import re, subprocess, sys; out = subprocess.check_output(["swiftc", "--version"], text=True); m = re.search(r"version (\d+)\.(\d+)", out); assert m and (int(m.group(1)), int(m.group(2))) >= (6, 2), f"Need Swift >= 6.2 for SpeechAnalyzer, got: {out}"'
+          python3 -c 'import re, subprocess; out = subprocess.check_output(["swiftc", "--version"], text=True); m = re.search(r"version (\d+)\.(\d+)", out); assert m and (int(m.group(1)), int(m.group(2))) >= (6, 2), f"Need Swift >= 6.2 for SpeechAnalyzer, got: {out}"'
           swiftc -O -target arm64-apple-macosx14.0 native/findstill-apple.swift -o findstill-apple \
             -framework AVFoundation -framework CoreGraphics -framework Foundation \
             -framework ImageIO -framework NaturalLanguage -framework Photos \
@@ -32,19 +33,23 @@ jobs:
           node-version: "22"
       - run: node scripts/check-server-json.mjs
       - run: node scripts/check-ui-buttons.mjs
+      - run: node scripts/check-readme.mjs
       - run: node --check bin/findstill.js && node --check bin/findstill-mcp.js
       - run: node --check static/app.js && node --check static/theme.js
-      - name: Verify icon assets exist and are consistent
+      - name: Verify icon and Castor signature assets exist and match
         run: |
           test -s docs/findstill-mark.svg
           test -s docs/findstill-icon-512.png
+          test -s docs/castor-footer.svg
           test -s static/favicon.svg
           test -s raycast/assets/extension-icon.png
           test -s claude-plugin/.claude-plugin/icon.png
           test -s plugin/assets/icon.png
+          test -s plugin/assets/logo.png
           cmp -s docs/findstill-icon-512.png raycast/assets/extension-icon.png
           cmp -s docs/findstill-icon-512.png claude-plugin/.claude-plugin/icon.png
           cmp -s docs/findstill-icon-512.png plugin/assets/icon.png
+          cmp -s docs/findstill-icon-512.png plugin/assets/logo.png
 
   raycast:
     runs-on: ubuntu-latest

@@ -78,7 +78,8 @@ function caption(row) {
 
 const KIND = { seen: "Seen", said: "Said", on_screen: "On screen" };
 function momentLabel(moment) {
-  return moment ? `${moment.time_label} · ${KIND[moment.kind] || moment.kind}` : "";
+  // Text found on a still photo has no time.
+  return moment ? [moment.time_label, KIND[moment.kind] || moment.kind].filter(Boolean).join(" · ") : "";
 }
 
 function render(result) {
@@ -103,7 +104,7 @@ function render(result) {
     img.alt = "";
     img.hidden = true;
     frame.append(img);
-    if (row.media_type === "video") {
+    if (row.media_type === "video" || moment) {
       const badge = document.createElement("span");
       badge.className = `badge${moment && moment.kind ? ` kind-${moment.kind}` : ""}`;
       badge.textContent = moment ? momentLabel(moment) : "Video";
@@ -133,9 +134,9 @@ function render(result) {
 
 function openPhoto(row) {
   say("Opening in Photos…");
-  const args = row.moment ? { uuid: row.uuid, time: row.moment.time } : { uuid: row.uuid };
+  const args = row.moment && Number.isFinite(row.moment.time) ? { uuid: row.uuid, time: row.moment.time } : { uuid: row.uuid };
   callTool("open_in_photos", args)
-    .then(() => say(row.moment ? `Opened · scrub to ${row.moment.time_label}` : `Opened in Photos`))
+    .then(() => say(row.moment && row.moment.time_label ? `Opened · scrub to ${row.moment.time_label}` : `Opened in Photos`))
     .catch((error) => say(error.message, true));
 }
 

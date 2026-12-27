@@ -130,6 +130,10 @@ fn validate(p: &mut Value) -> Result<()> {
         p.get("has_text").is_none()
             || matches!(strv(p, "has_text"), "" | "0" | "false" | "1" | "true")
     );
+    if !strv(p, "similar").is_empty() {
+        ensure!(strv(p, "q").trim().is_empty());
+        p["similar"] = json!(canonical(strv(p, "similar"))?);
+    }
     let n = strv(p, "limit");
     let n = if n.is_empty() {
         60
@@ -197,12 +201,21 @@ fn handle(app: Shared, path: &str, mut p: Value) -> Result<Response> {
                     Some(m.query(q)?)
                 }
             };
-            let mut result = store().search(&p, vector.as_deref())?;
-            if vector.is_some()
-                && let Some(activity) = &app.activity
-            {
-                activity.used_index.store(true, Ordering::Relaxed);
-            }
+            let mark_used = || {
+                if (vector.is_some() || !strv(&p, "similar").is_empty())
+                    && let Some(activity) = &app.activity
+                {
+                    activity.used_index.store(true, Ordering::Relaxed);
+                }
+            };
+            let mut result = match store().search(&p, vector.as_deref()) {
+                Err(e) if e.to_string() == "Unknown similarity asset" => {
+                    mark_used();
+                    return Ok(error(StatusCode::NOT_FOUND, "Unknown similarity asset"));
+                }
+                r => r?,
+            };
+            mark_used();
             result["elapsed_ms"] = json!((start.elapsed().as_secs_f64() * 10000.).round() / 10.);
             Ok(Json(result).into_response())
         }

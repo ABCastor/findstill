@@ -1,6 +1,6 @@
 [package]
 name = "findstill"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 
 [profile.release]
@@ -16,7 +16,7 @@ debug = 0
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
-bytemuck = "1"
+bytemuck = {version="1",features=["derive","min_const_generics"]}
 candle-core = "0.9"
 candle-nn = "0.9"
 chrono = "0.4"
@@ -34,7 +34,7 @@ safetensors = "0.6"
 serde = {version="1", features=["derive"]}
 serde_json = {version="1",features=["float_roundtrip"]}
 tempfile = "3"
-tokenizers = {version="0.22",default-features=false,features=["onig"]}
+half = {version="2",features=["bytemuck"]}
 tokio = {version="1",features=["rt-multi-thread","net","time","sync","macros"]}
 unicode-normalization = "0.1"
 wait-timeout = "0.2"

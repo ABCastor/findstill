@@ -1,6 +1,8 @@
+use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Result, ensure};
+use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{DType, Device, Module, Tensor};
-use candle_nn::{LayerNorm, Linear, VarBuilder, layer_norm, linear};
+use candle_nn::{LayerNorm, VarBuilder, layer_norm};
 use lru::LruCache;
 use memmap2::Mmap;
 use std::{
@@ -9,7 +11,41 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-use tokenizers::Tokenizer;
+enum Linear {
+    Float(candle_nn::Linear),
+    Q8(QMatMul, Tensor),
+}
+impl Linear {
+    fn new(w: Tensor, b: Option<Tensor>) -> Self {
+        Self::Float(candle_nn::Linear::new(w, b))
+    }
+    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        match self {
+            Self::Float(l) => l.forward(x),
+            Self::Q8(w, b) => w.forward(x)?.broadcast_add(b),
+        }
+    }
+}
+type Packed<'a> = Option<&'a safetensors::SafeTensors<'a>>;
+fn linear(input: usize, output: usize, v: VarBuilder, packed: Packed<'_>) -> Result<Linear> {
+    if let Some(source) = packed {
+        let tensor = source.tensor(&format!("{}.weight", v.prefix()))?;
+        let buf = tensor.data();
+        ensure!(
+            tensor.dtype() == safetensors::Dtype::U8
+                && buf.len() == output * input / 32 * 34
+                && (buf.as_ptr() as usize).is_multiple_of(2),
+            "Invalid Q8 weight"
+        );
+        let storage = QStorage::from_data(buf.into(), v.device(), GgmlDType::Q8_0)?;
+        Ok(Linear::Q8(
+            QMatMul::from_qtensor(QTensor::new(storage, (output, input))?)?,
+            v.get(output, "bias")?,
+        ))
+    } else {
+        Ok(Linear::Float(candle_nn::linear(input, output, v)?))
+    }
+}
 pub const MODEL: &str = "google/siglip2-base-patch16-224";
 pub const REV: &str = "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2";
 const W: usize = 768;
@@ -66,10 +102,10 @@ fn device() -> Result<Device> {
 }
 struct Mlp(Linear, Linear);
 impl Mlp {
-    fn load(v: VarBuilder) -> Result<Self> {
+    fn load(v: VarBuilder, packed: Packed<'_>) -> Result<Self> {
         Ok(Self(
-            linear(W, 3072, v.pp("fc1"))?,
-            linear(3072, W, v.pp("fc2"))?,
+            linear(W, 3072, v.pp("fc1"), packed)?,
+            linear(3072, W, v.pp("fc2"), packed)?,
         ))
     }
     fn run(&self, x: &Tensor) -> Result<Tensor> {
@@ -97,8 +133,8 @@ struct Block {
     mlp: Mlp,
 }
 impl Block {
-    fn load(v: VarBuilder) -> Result<Self> {
-        let proj = |key: &str| linear(W, W, v.pp("self_attn").pp(key));
+    fn load(v: VarBuilder, packed: Packed<'_>) -> Result<Self> {
+        let proj = |key: &str| linear(W, W, v.pp("self_attn").pp(key), packed);
         Ok(Self {
             q: proj("q_proj")?,
             k: proj("k_proj")?,
@@ -106,7 +142,7 @@ impl Block {
             out: proj("out_proj")?,
             n1: layer_norm(W, 1e-6, v.pp("layer_norm1"))?,
             n2: layer_norm(W, 1e-6, v.pp("layer_norm2"))?,
-            mlp: Mlp::load(v.pp("mlp"))?,
+            mlp: Mlp::load(v.pp("mlp"), packed)?,
         })
     }
     fn run(&self, x: Tensor) -> Result<Tensor> {
@@ -126,14 +162,14 @@ struct Tower {
     norm: LayerNorm,
 }
 impl Tower {
-    fn load(v: VarBuilder, text: bool) -> Result<Self> {
+    fn load(v: VarBuilder, text: bool, packed: Packed<'_>) -> Result<Self> {
         Ok(Self {
             pos: v.get(
                 (if text { 64 } else { 196 }, W),
                 "embeddings.position_embedding.weight",
             )?,
             layers: (0..12)
-                .map(|i| Block::load(v.pp(format!("encoder.layers.{i}"))))
+                .map(|i| Block::load(v.pp(format!("encoder.layers.{i}")), packed))
                 .collect::<Result<_>>()?,
             norm: layer_norm(
                 W,
@@ -198,13 +234,61 @@ impl TokenRows {
         Ok(rows)
     }
 }
-fn tokenizer(dir: &Path) -> Result<Tokenizer> {
-    let mut tok = Tokenizer::from_file(dir.join("tokenizer.json"))
-        .map_err(|_| anyhow::anyhow!("Invalid tokenizer"))?;
-    tok.with_padding(None);
-    tok.with_truncation(None)
-        .map_err(|_| anyhow::anyhow!("Invalid truncation"))?;
-    Ok(tok)
+// Pack linear weights in blocks of 32 signed bytes and one half scale.
+// Position embeddings, layer norms and biases retain full precision.
+fn text_weights(home: &Path, source: &safetensors::SafeTensors<'_>) -> Result<Mmap> {
+    let path = home.join("text-tower-q8_0.safetensors");
+    if let Ok(file) = File::open(&path)
+        && let Ok(map) = unsafe { Mmap::map(&file) }
+        && let Ok((_, meta)) = safetensors::SafeTensors::read_metadata(&map)
+        && meta
+            .metadata()
+            .as_ref()
+            .and_then(|m| m.get("revision"))
+            .is_some_and(|r| r == REV)
+    {
+        return Ok(map);
+    }
+    let scratch = std::env::var_os("FINDSTILL_READ_ONLY")
+        .map(|_| tempfile::tempdir())
+        .transpose()?;
+    let home = scratch.as_ref().map_or(home, |d| d.path());
+    let path = home.join("text-tower-q8_0.safetensors");
+    crate::install::private_dir(home)?;
+    let tmp = tempfile::NamedTempFile::new_in(home)?;
+    let mut weights = vec![];
+    for (name, t) in source.tensors() {
+        if !name.starts_with("text_model.") || t.shape().len() != 2 || name.contains(".embeddings.")
+        {
+            continue;
+        }
+        ensure!(t.dtype() == safetensors::Dtype::F32);
+        let x = Tensor::from_raw_buffer(t.data(), DType::F32, t.shape(), &Device::Cpu)?;
+        let q = QTensor::quantize(&x, GgmlDType::Q8_0)?;
+        weights.push((name, q.data()?.into_owned()));
+    }
+    ensure!(weights.len() == 73, "Unexpected text tower");
+    let tensors = weights
+        .iter()
+        .map(|(name, data)| {
+            Ok((
+                name,
+                safetensors::tensor::TensorView::new(
+                    safetensors::Dtype::U8,
+                    vec![data.len()],
+                    data,
+                )?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    safetensors::serialize_to_file(
+        tensors,
+        Some([("revision".into(), REV.into())].into()),
+        tmp.path(),
+    )?;
+    tmp.as_file().sync_all()?;
+    let file = tmp.persist(path)?;
+    Ok(unsafe { Mmap::map(&file)? })
 }
 pub struct Text {
     tower: Tower,
@@ -216,7 +300,7 @@ impl Text {
     pub fn load() -> Result<Self> {
         let dir = cache(false)?;
         let d = device()?;
-        let dtype = if d.is_metal() { DType::F16 } else { DType::F32 };
+        let dtype = DType::F32;
         let path = dir.join("model.safetensors");
         // Cache files are immutable by revision. Downloads are installed by atomic rename.
         let file = File::open(&path)?;
@@ -225,26 +309,23 @@ impl Text {
         let table = st.tensor("text_model.embeddings.token_embedding.weight")?;
         ensure!(table.shape() == [256000, W] && table.dtype() == safetensors::Dtype::F32);
         let offset = table.data().as_ptr() as usize - map.as_ptr() as usize;
-        let v =
-            unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, &d)? }.pp("text_model");
+        let home = crate::install::home();
+        let tok = Tokenizer::load(&dir, &home)?;
+        let weights = d.is_metal().then(|| text_weights(&home, &st)).transpose()?;
+        let packed = weights
+            .as_deref()
+            .map(safetensors::SafeTensors::deserialize)
+            .transpose()?;
+        let v = VarBuilder::from_slice_safetensors(&map, dtype, &d)?.pp("text_model");
         Ok(Self {
-            tower: Tower::load(v.clone(), true)?,
-            head: linear(W, W, v.pp("head"))?,
-            tok: tokenizer(&dir)?,
+            tower: Tower::load(v.clone(), true, packed.as_ref())?,
+            head: linear(W, W, v.pp("head"), packed.as_ref())?,
+            tok,
             tokens: TokenRows::new(file, offset as u64)?,
         })
     }
     pub fn ids(&self, q: &str) -> Result<Vec<u32>> {
-        let mut ids = self
-            .tok
-            .encode(q, false)
-            .map_err(|_| anyhow::anyhow!("Tokenization failed"))?
-            .get_ids()
-            .to_vec();
-        ids.truncate(63);
-        ids.push(1);
-        ids.resize(64, 0);
-        Ok(ids)
+        Ok(self.tok.ids(q))
     }
     pub fn encode(&self, q: &str) -> Result<Vec<f32>> {
         let rows = self.tokens.lookup(&self.ids(q)?)?;
@@ -273,8 +354,9 @@ impl Vision {
     pub fn load(download: bool) -> Result<Self> {
         let path = cache(download)?.join("model.safetensors");
         let d = device()?;
-        let v = unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, &d)? }
-            .pp("vision_model");
+        let dtype = if d.is_metal() { DType::F16 } else { DType::F32 };
+        let v =
+            unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, &d)? }.pp("vision_model");
         let h = v.pp("head");
         let a = h.pp("attention");
         let w = a.get((3 * W, W), "in_proj_weight")?;
@@ -288,21 +370,22 @@ impl Vision {
         }
         let p = v.pp("embeddings.patch_embedding");
         Ok(Self {
-            tower: Tower::load(v, false)?,
+            tower: Tower::load(v, false, None)?,
             patch: Linear::new(
                 p.get((W, 3, 16, 16), "weight")?.reshape((W, W))?,
                 Some(p.get(W, "bias")?),
             ),
             probe: h.get((1, 1, W), "probe")?,
             proj,
-            out: linear(W, W, a.pp("out_proj"))?,
+            out: linear(W, W, a.pp("out_proj"), None)?,
             norm: layer_norm(W, 1e-6, h.pp("layernorm"))?,
-            mlp: Mlp::load(h.pp("mlp"))?,
+            mlp: Mlp::load(h.pp("mlp"), None)?,
         })
     }
     pub fn images(&self, images: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         let b = images.len();
-        let x = Tensor::from_vec(images.concat(), (b, 196, W), self.probe.device())?;
+        let x = Tensor::from_vec(images.concat(), (b, 196, W), self.probe.device())?
+            .to_dtype(self.probe.dtype())?;
         let y = self.tower.run(self.patch.forward(&x)?)?;
         let q = self.proj[0].forward(&self.probe)?.repeat((b, 1, 1))?;
         let z = attention(
@@ -314,6 +397,7 @@ impl Vision {
         let pooled = (&z + self.mlp.run(&self.norm.forward(&z)?)?)?;
         Ok(pooled
             .reshape((b, W))?
+            .to_dtype(DType::F32)?
             .to_vec2()?
             .into_iter()
             .map(normalize)

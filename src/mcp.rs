@@ -169,16 +169,26 @@ impl Service {
                 }
                 json!({"thumbnails":map})
             }
-            "search_photos" => {
+            "search_photos" | "find_similar_photos" => {
                 let limit = a["limit"].as_u64().unwrap_or(12);
                 let count = a["preview_images"].as_u64().unwrap_or(4);
                 ensure!((1..=60).contains(&limit) && count <= 12);
                 let mut p = json!({"q":strv(a,"query"),"limit":limit});
+                if name == "find_similar_photos" {
+                    p = json!({"similar":id()?,"limit":limit});
+                }
                 for k in ["person", "place", "date_from", "date_to", "media_type"] {
                     p[k] = json!(strv(a, k))
                 }
+                if a["has_text"].as_bool() == Some(true) {
+                    p["has_text"] = json!("1")
+                }
                 let mut d = self.request("search", &p)?;
-                d["query"] = p["q"].clone();
+                if name == "find_similar_photos" {
+                    d["similar"] = p["similar"].clone();
+                } else {
+                    d["query"] = p["q"].clone();
+                }
                 for row in array(&d["results"]).iter().take(count as usize) {
                     if let Ok(i) =
                         self.image(strv(row, "uuid"), row["moment"]["frame_id"].as_i64(), 384)
@@ -197,6 +207,7 @@ impl Service {
                 matches!(
                     k.as_str(),
                     "indexed"
+                        | "ocr_indexed"
                         | "failed"
                         | "library_total"
                         | "indexing"
@@ -231,6 +242,10 @@ pub fn tools() -> Value {
             "Ranked local photos and video moments by visual description, speech, on-screen text and filters.",
         ),
         (
+            "find_similar_photos",
+            "Local photos and video frames visually similar to an indexed asset, excluding the source.",
+        ),
+        (
             "get_photo",
             "Metadata and a larger JPEG preview for one asset.",
         ),
@@ -252,17 +267,17 @@ pub fn tools() -> Value {
         let mut props = json!({});
         let mut required = vec![];
         match name {
-            "search_photos" => {
-                for k in [
-                    "query",
-                    "person",
-                    "place",
-                    "date_from",
-                    "date_to",
-                    "media_type",
-                ] {
+            "search_photos" | "find_similar_photos" => {
+                if name == "find_similar_photos" {
+                    required.push("uuid");
+                    props["uuid"] = json!({"type":"string","format":"uuid"});
+                } else {
+                    props["query"] = json!({"type":"string"});
+                }
+                for k in ["person", "place", "date_from", "date_to", "media_type"] {
                     props[k] = json!({"type":"string"})
                 }
+                props["has_text"] = json!({"type":"boolean"});
                 props["limit"] = json!({"type":"integer","minimum":1,"maximum":60,"default":12});
                 props["preview_images"] =
                     json!({"type":"integer","minimum":0,"maximum":12,"default":4})
@@ -283,7 +298,7 @@ pub fn tools() -> Value {
         let mut tool = json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},"outputSchema":{"type":"object","additionalProperties":true},"annotations":{"readOnlyHint":name!="open_in_photos","destructiveHint":false,"idempotentHint":true,"openWorldHint":false}});
         if matches!(
             name,
-            "search_photos" | "photo_thumbnails" | "open_in_photos"
+            "search_photos" | "find_similar_photos" | "photo_thumbnails" | "open_in_photos"
         ) {
             tool["_meta"] = json!({"ui":{"resourceUri":URI,"visibility":if name=="photo_thumbnails"{vec!["app"]}else{vec!["model","app"]}}})
         }

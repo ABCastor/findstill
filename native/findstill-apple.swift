@@ -228,15 +228,31 @@ func page(_ path: String, _ lines: [RecognizedLine]?) -> [String: Any] {
     return ["path": path, "lines": lines.map { ["text": $0.text, "confidence": $0.confidence] as [String: Any] }]
 }
 
-func ocrCommand(_ languages: [String], _ paths: [String]) -> [String:Any] {
-    var pages: [[String: Any]] = []
-    for path in paths {
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            pages.append(["path": path, "lines": [], "error": "decode failed"])
-            continue
+func ocrCommand(_ languages: [String], _ paths: [String]) async -> [String:Any] {
+    typealias ResultPage = (Int, Bool, [RecognizedLine]?)
+    var pages = Array(repeating: [String: Any](), count: paths.count)
+    await withTaskGroup(of: ResultPage.self) { group in
+        func submit(_ i: Int) {
+            group.addTask {
+                autoreleasepool {
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 2048
+                    ]
+                    guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: paths[i]) as CFURL, nil),
+                          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                    else { return (i, false, nil) }
+                    return (i, true, recognize(image, languages))
+                }
+            }
         }
-        pages.append(page(path, recognize(image, languages)))
+        for i in 0..<min(4, paths.count) { submit(i) }
+        var next = 4
+        for await (i, decoded, lines) in group {
+            pages[i] = decoded ? page(paths[i], lines) : ["path": paths[i], "lines": [], "error": "decode failed"]
+            if next < paths.count { submit(next); next += 1 }
+        }
     }
     return ["schema_version": 1, "pages": pages]
 }
@@ -361,7 +377,7 @@ case "frames" where args.count == 5, "analyze" where args.count == 6:
 case "transcribe" where args.count >= 4:
     emit(await transcribeCommand(args[1], args[2], Array(args[3...])))
 case "ocr" where args.count >= 3:
-    emit(ocrCommand(args[1].split(separator: ",").map(String.init), Array(args[2...])))
+    emit(await ocrCommand(args[1].split(separator: ",").map(String.init), Array(args[2...])))
 case "read-page" where args.count == 2: readPage(args[1])
 case "locales":
     #if compiler(>=6.2)

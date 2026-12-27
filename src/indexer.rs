@@ -44,6 +44,9 @@ pub fn writer(h: &Path, video: bool) -> Result<Connection> {
     } else {
         store::SCHEMA
     })?;
+    if !video {
+        db.execute_batch(crate::ocr::SCHEMA)?;
+    }
     for ext in ["sqlite3-wal", "sqlite3-shm"] {
         let f = p.with_extension(ext);
         if f.exists() {
@@ -153,6 +156,7 @@ pub fn synchronize(d: &mut Connection, assets: &[Value]) -> Result<Vec<Value>> {
         }
     }
     tx.execute("DELETE FROM assets WHERE generation<>?", [generation])?;
+    crate::ocr::sync(&tx)?;
     tx.commit()?;
     Ok(pending)
 }
@@ -180,15 +184,19 @@ pub fn index(h: &Path, batch: usize, limit: Option<usize>) -> Result<Value> {
         )?;
         if !pending.is_empty() {
             let model = Vision::load(true)?;
-            for chunk in pending.chunks(batch) {
-                let decoded: Vec<_> = chunk
+            fn decode(chunk: &[Value]) -> Vec<Option<(&str, Vec<f32>)>> {
+                chunk
                     .par_iter()
                     .map(|a| {
                         paths(a)
                             .into_iter()
                             .find_map(|p| model::pixels(Path::new(p)).ok().map(|v| (p, v)))
                     })
-                    .collect();
+                    .collect()
+            }
+            let mut chunks = pending.chunks(batch).peekable();
+            let mut decoded = decode(chunks.peek().unwrap());
+            while let Some(chunk) = chunks.next() {
                 let mut valid = vec![];
                 let mut images = vec![];
                 for (a, item) in chunk.iter().zip(decoded) {
@@ -204,8 +212,20 @@ pub fn index(h: &Path, batch: usize, limit: Option<usize>) -> Result<Value> {
                         )?;
                     }
                 }
-                if !images.is_empty() {
-                    let vectors = model.images(&images)?;
+                let next = chunks.peek().copied().unwrap_or_default();
+                let (vectors, prepared) = rayon::join(
+                    || {
+                        if images.is_empty() {
+                            Ok(vec![])
+                        } else {
+                            model.images(&images)
+                        }
+                    },
+                    || decode(next),
+                );
+                decoded = prepared;
+                let vectors = vectors?;
+                if !vectors.is_empty() {
                     let tx = db.transaction()?;
                     for (a, v) in valid.iter().zip(vectors) {
                         tx.execute(
@@ -237,13 +257,18 @@ pub fn index(h: &Path, batch: usize, limit: Option<usize>) -> Result<Value> {
             json!({"indexing":false,"error":"Photo indexing failed"}),
         )?
     }
+    drop(db);
     drop(guard);
     let mut out = result?;
+    if c["photo_ocr"] == true {
+        out["ocr"] = crate::ocr::index(h, batch, limit)?;
+    }
     if c["video_search"] == true && limit.is_none() {
         out["video"] = crate::video::index(h, None, &[], false)?
     }
     if let Err(err) = crate::thumbnails::prune(h, 4000) {
         eprintln!("Warning: thumbnail cache prune skipped: {err}");
     }
+    crate::vectors::refresh(h)?;
     Ok(out)
 }

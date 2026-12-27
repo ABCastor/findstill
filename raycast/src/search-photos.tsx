@@ -16,8 +16,9 @@ import { useEffect, useState } from "react";
 
 type Moment = {
   kind: "seen" | "said" | "on_screen";
-  time: number;
-  time_label: string;
+  // Text found on a still photo has no time.
+  time: number | null;
+  time_label: string | null;
   snippet?: string;
   frame_url?: string | null;
 };
@@ -53,7 +54,7 @@ type TranscriptResponse = {
 const kinds = { seen: "seen", said: "said", on_screen: "on screen" };
 
 function momentLabel(moment: Moment) {
-  return `${moment.time_label} · ${kinds[moment.kind] ?? moment.kind}`;
+  return [moment.time_label, kinds[moment.kind] ?? moment.kind].filter(Boolean).join(" · ");
 }
 
 type SearchResponse = { results: Photo[]; total: number };
@@ -137,7 +138,7 @@ function caption(photo: Photo) {
 async function openInPhotos(photo: Photo) {
   const toast = await showToast({ style: Toast.Style.Animated, title: "Opening in Photos" });
   try {
-    const time = photo.moment ? `?t=${encodeURIComponent(photo.moment.time)}` : "";
+    const time = photo.moment?.time != null ? `?t=${encodeURIComponent(photo.moment.time)}` : "";
     const response = await fetch(`${service}/api/assets/${photo.uuid}/open${time}`, {
       method: "POST",
       headers: { "X-Media-Search-Client": "cli" },
@@ -146,7 +147,7 @@ async function openInPhotos(photo: Photo) {
       throw new Error(((await response.json()) as { detail?: string }).detail || `HTTP ${response.status}`);
     toast.style = Toast.Style.Success;
     toast.title = "Opened in Photos";
-    if (photo.moment) toast.message = `Scrub to ${photo.moment.time_label}`;
+    if (photo.moment?.time_label) toast.message = `Scrub to ${photo.moment.time_label}`;
   } catch (error) {
     toast.style = Toast.Style.Failure;
     toast.title = "Photos could not open it";
@@ -181,7 +182,12 @@ function PhotoDetail({ photo }: { photo: Photo }) {
           {photo.place ? <Detail.Metadata.Label title="Place" text={photo.place} /> : null}
           {photo.persons.length ? <Detail.Metadata.Label title="People" text={photo.persons.join(", ")} /> : null}
           <Detail.Metadata.Label title="File" text={photo.filename} />
-          {photo.moment ? <Detail.Metadata.Label title="Moment" text={momentLabel(photo.moment)} /> : null}
+          {photo.moment ? (
+            <Detail.Metadata.Label
+              title={photo.moment.time_label ? "Moment" : "Match"}
+              text={photo.moment.time_label ? momentLabel(photo.moment) : "Text on photo"}
+            />
+          ) : null}
           {photo.moment?.snippet ? <Detail.Metadata.Label title="Words" text={`"${photo.moment.snippet}"`} /> : null}
           {transcript?.language ? <Detail.Metadata.Label title="Language" text={transcript.language} /> : null}
         </Detail.Metadata>
@@ -197,6 +203,12 @@ function Actions({ photo, detail, transcript }: { photo: Photo; detail?: boolean
     <ActionPanel>
       <Action title="Open in Photos" icon={Icon.Image} onAction={() => openInPhotos(photo)} />
       {detail ? <Action.Push title="Show Preview" icon={Icon.Eye} target={<PhotoDetail photo={photo} />} /> : null}
+      <Action.Push
+        title="Find Similar Photos"
+        icon={Icon.MagnifyingGlass}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "s" }}
+        target={<SimilarPhotos photo={photo} />}
+      />
       {fullTranscript ? (
         <Action.CopyToClipboard
           title="Copy Video Transcript"
@@ -211,6 +223,64 @@ function Actions({ photo, detail, transcript }: { photo: Photo; detail?: boolean
         shortcut={{ modifiers: ["cmd"], key: "d" }}
       />
     </ActionPanel>
+  );
+}
+
+function itemSubtitle(photo: Photo) {
+  if (photo.moment) return `${photo.media_type === "video" ? "Video" : "Photo"} · ${momentLabel(photo.moment)}`;
+  return photo.media_type === "video" ? "Video" : photo.persons.join(", ");
+}
+
+function PhotoItem({ photo, thumbnail }: { photo: Photo; thumbnail?: string }) {
+  return (
+    <Grid.Item
+      content={thumbnail ? { source: thumbnail } : ""}
+      title={caption(photo)}
+      subtitle={itemSubtitle(photo)}
+      actions={<Actions photo={photo} detail />}
+    />
+  );
+}
+
+function ServiceError({ error }: { error: Error }) {
+  const missing = /\b404\b|not found/i.test(error.message);
+  return (
+    <Grid.EmptyView
+      icon={Icon.ExclamationMark}
+      title={missing ? "Item is no longer in the index" : "Findstill is not running"}
+      description={
+        missing
+          ? "Refresh your Findstill index and try again."
+          : `Start it with \`findstill serve\`, or check the service address in preferences. (${error.message})`
+      }
+    />
+  );
+}
+
+function SimilarPhotos({ photo }: { photo: Photo }) {
+  const params = new URLSearchParams({ similar: photo.uuid, limit: "60" });
+  const { data, isLoading, error } = useFetch<SearchResponse>(`${service}/api/search?${params}`);
+  const thumbnails = useImages(data?.results ?? [], "thumbnail");
+  const label = photo.place || photo.filename || "selected item";
+  return (
+    <Grid
+      columns={5}
+      aspectRatio="1"
+      fit={Grid.Fit.Fill}
+      isLoading={isLoading}
+      navigationTitle={`Similar to ${label}`}
+      searchBarPlaceholder="Filter by date or place"
+    >
+      {error ? (
+        <ServiceError error={error} />
+      ) : (
+        <Grid.Section title={`Similar to ${label}`}>
+          {(data?.results ?? []).map((match) => (
+            <PhotoItem key={match.uuid} photo={match} thumbnail={thumbnails[match.uuid]} />
+          ))}
+        </Grid.Section>
+      )}
+    </Grid>
   );
 }
 
@@ -246,30 +316,14 @@ export default function Command() {
       }
     >
       {error ? (
-        <Grid.EmptyView
-          icon={Icon.ExclamationMark}
-          title="Findstill is not running"
-          description={`Start it with \`findstill serve\`, or check the service address in preferences. (${error.message})`}
-        />
+        <ServiceError error={error} />
       ) : (
         <Grid.Section
           title={query.trim() ? "Best matches" : "Most recent"}
           subtitle={data ? `${data.total.toLocaleString()} searchable` : undefined}
         >
           {(data?.results ?? []).map((photo) => (
-            <Grid.Item
-              key={photo.uuid}
-              content={thumbnails[photo.uuid] ? { source: thumbnails[photo.uuid] } : ""}
-              title={caption(photo)}
-              subtitle={
-                photo.media_type === "video"
-                  ? photo.moment
-                    ? `Video · ${momentLabel(photo.moment)}`
-                    : "Video"
-                  : photo.persons.join(", ")
-              }
-              actions={<Actions photo={photo} detail />}
-            />
+            <PhotoItem key={photo.uuid} photo={photo} thumbnail={thumbnails[photo.uuid]} />
           ))}
         </Grid.Section>
       )}

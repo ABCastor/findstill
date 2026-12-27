@@ -8,15 +8,19 @@ pub const SCHEMA: &str = r#"
                 CREATE INDEX IF NOT EXISTS assets_indexed ON assets(uuid) WHERE embedding IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS assets_failed ON assets(uuid) WHERE error IS NOT NULL;
             "#;
-use crate::video_store::{self, Frames, label};
-use anyhow::{Result, ensure};
+use crate::{
+    ocr,
+    vectors::{self, Snapshot},
+    video_store::{self, label},
+};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 const RRF_K: usize = 60;
@@ -61,27 +65,12 @@ fn snippet(s: &str, q: &str) -> String {
         if start + 160 < n { "…" } else { "" }
     )
 }
-pub type Signature = [Option<(SystemTime, u64)>; 2];
-pub fn signature(path: &Path) -> Signature {
-    [path.to_owned(), path.with_extension("sqlite3-wal")].map(|p| {
-        let m = p.metadata().ok()?;
-        // SQLite can create an empty WAL when a reader opens the database.
-        if m.len() == 0 && p != path {
-            return None;
-        }
-        Some((m.modified().ok()?, m.len()))
-    })
-}
 pub fn reader(p: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(30))?;
     Ok(db)
 }
-pub fn add_vector(v: &mut Vec<f32>, b: &[u8]) -> Result<()> {
-    ensure!(b.len() == 768 * 4, "Invalid vector length");
-    v.extend(b.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes));
-    Ok(())
-}
+#[cfg(test)]
 #[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
@@ -100,6 +89,7 @@ unsafe extern "C" {
         incy: i32,
     );
 }
+#[cfg(test)]
 pub fn scores(m: &[f32], q: &[f32]) -> Vec<f32> {
     assert_eq!(q.len(), 768);
     let n = m.len() / 768;
@@ -139,7 +129,13 @@ fn round(x: f64, n: f64) -> f64 {
     (x * n).round_ties_even() / n
 }
 pub fn public(a: &Value) -> Value {
-    AssetRow::new(a).public_base
+    let mut v = public_base(a);
+    if a["media_type"] == "video"
+        && let Some(duration) = a["duration"].as_f64()
+    {
+        v["duration"] = json!(round(duration, 100.));
+    }
+    v
 }
 fn public_base(a: &Value) -> Value {
     let u = strv(a, "uuid");
@@ -190,55 +186,14 @@ fn state(db: &Connection) -> Result<Value> {
     }
     Ok(v)
 }
-struct AssetRow {
-    uuid: String,
-    date: String,
-    date_day: String,
-    place: String,
-    place_folded: String,
-    persons: Vec<String>,
-    is_video: bool,
-    duration: Option<f64>,
-    public_base: Value,
-}
-impl AssetRow {
-    fn new(a: &Value) -> Self {
-        let date = strv(a, "date").to_owned();
-        let place = strv(a, "place").to_owned();
-        let mut row = Self {
-            uuid: strv(a, "uuid").to_owned(),
-            date_day: date.get(..10).unwrap_or("").to_owned(),
-            date,
-            place_folded: fold(&place),
-            place,
-            persons: array(&a["persons"])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            is_video: a["media_type"] == "video",
-            duration: a["duration"].as_f64(),
-            public_base: public_base(a),
-        };
-        if row.is_video
-            && let Some(duration) = row.duration
-        {
-            row.public_base["duration"] = json!(round(duration, 100.));
-        }
-        row
-    }
-}
 #[derive(Default)]
 pub struct Store {
     pub home: PathBuf,
     last_used: Option<Instant>,
-    rows: Vec<AssetRow>,
     options: axum::body::Bytes,
-    unindexed: Vec<AssetRow>,
-    matrix: Vec<f32>,
-    ids: HashMap<String, usize>,
-    sig: Signature,
-    frames: Frames,
+    snapshot: Option<Snapshot>,
+    loaded: bool,
+    photo: Option<Connection>,
     video: Option<Connection>,
 }
 impl Store {
@@ -270,39 +225,16 @@ impl Store {
         self.refresh(false)?;
         Ok(self.options.clone())
     }
-    fn build_options(&self) -> Result<axum::body::Bytes> {
-        let mut people = BTreeMap::new();
-        let mut places = BTreeMap::new();
-        let mut video = 0;
-        let mut with_text = 0;
-        for a in self.rows.iter().chain(&self.unindexed) {
-            for name in &a.persons {
-                *people.entry(name.as_str()).or_insert(0usize) += 1;
-            }
-            if !a.place.is_empty() {
-                *places.entry(a.place.as_str()).or_insert(0usize) += 1;
-            }
-            if a.is_video {
-                video += 1;
-                with_text += usize::from(self.frames.text_uuids.contains(&a.uuid));
-            }
-        }
-        let total = self.rows.len() + self.unindexed.len();
-        let persons: Vec<_> = people.keys().copied().collect();
-        let places_list: Vec<_> = places.keys().copied().collect();
-        let mut person_counts: Vec<_> = people.into_iter().collect();
-        let mut place_counts: Vec<_> = places.into_iter().collect();
-        person_counts.sort_by_key(|x| std::cmp::Reverse(x.1));
-        place_counts.sort_by_key(|x| std::cmp::Reverse(x.1));
-        place_counts.truncate(200);
-        Ok(serde_json::to_vec(&json!({"persons":persons,"places":places_list,"person_counts":person_counts,"place_counts":place_counts,"counts":{"total":total,"image":total-video,"video":video,"with_text":with_text}}))?.into())
-    }
     pub fn status(&mut self) -> Result<Value> {
         let mut v = json!({"indexed":0,"failed":0,"library_total":0});
         let mut ids = HashSet::new();
+        let mut ocr_indexed = 0u64;
         if self.home.join("index.sqlite3").exists() {
             let d = self.db()?;
             v = state(&d)?;
+            if d.table_exists(None, "photo_texts")? {
+                ocr_indexed=d.query_row("SELECT count(*) FROM photo_texts t JOIN assets a ON a.uuid=t.uuid AND a.fingerprint IS t.fingerprint",[],|r|r.get(0))?;
+            }
             v.as_object_mut()
                 .unwrap()
                 .entry("library_total")
@@ -321,6 +253,7 @@ impl Store {
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?
         }
+        v["ocr_indexed"] = json!(ocr_indexed);
         v["indexing"] = json!(running(self.home.join("index.lock")));
         let mut video = json!({"indexing":running(self.home.join("video.lock")),"total":ids.len(),"done":0,"failed":0,"frames":0,"said_segments":0,"on_screen_segments":0});
         if let Some(d) = self.video()? {
@@ -366,7 +299,7 @@ impl Store {
         Ok(v)
     }
     pub fn vectors_loaded(&self) -> bool {
-        !self.matrix.is_empty() || !self.frames.matrix.is_empty()
+        self.loaded
     }
     pub fn unload(&mut self, idle_seconds: u64) -> bool {
         if self
@@ -381,178 +314,213 @@ impl Store {
     }
     pub fn refresh(&mut self, vectors: bool) -> Result<()> {
         self.last_used = Some(Instant::now());
-        let sig = signature(&self.home.join("index.sqlite3"));
-        let changed = self.sig != sig;
-        let reload_rows = changed || (vectors && self.matrix.is_empty() && !self.rows.is_empty());
-        if reload_rows {
-            self.options = Default::default();
-            self.rows = Vec::new();
-            self.unindexed = Vec::new();
-            self.ids = HashMap::new();
-            self.matrix = Vec::new();
-            if sig[0].is_some() {
-                let db = self.db()?;
-                let sql = if vectors {
-                    "SELECT metadata,embedding FROM assets ORDER BY rowid"
-                } else {
-                    "SELECT metadata,typeof(embedding)<>'null' FROM assets ORDER BY rowid"
-                };
-                let mut stmt = db.prepare(sql)?;
-                let mut rows = stmt.query([])?;
-                while let Some(r) = rows.next()? {
-                    let a = AssetRow::new(&serde_json::from_str(r.get_ref(0)?.as_str()?)?);
-                    if vectors {
-                        if matches!(r.get_ref(1)?, rusqlite::types::ValueRef::Null) {
-                            self.unindexed.push(a);
-                            continue;
-                        }
-                        add_vector(&mut self.matrix, r.get_ref(1)?.as_blob()?)?;
-                    } else if !r.get::<_, bool>(1)? {
-                        self.unindexed.push(a);
-                        continue;
-                    }
-                    self.ids.insert(a.uuid.clone(), self.rows.len());
-                    self.rows.push(a);
-                }
-            }
-        }
-        let vsig = signature(&self.home.join("video-index.sqlite3"));
-        let video_changed = if vsig[0].is_none() {
-            self.frames = Frames::default();
-            self.video.take().is_some()
-        } else {
-            self.video()?;
-            if let Some(db) = self.video.as_ref() {
-                self.frames
-                    .refresh(vsig, db, &self.ids, reload_rows, vectors)?
+        let sig = vectors::signature(&self.home);
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|s| s.sig() != sig || vectors && !s.has_vectors())
+        {
+            let snapshot = Snapshot::load(&self.home, vectors)?;
+            let photo = if snapshot.fts() {
+                Some(self.db()?)
             } else {
-                self.frames = Frames::default();
-                false
-            }
-        };
-        if reload_rows || video_changed || self.options.is_empty() {
-            self.options = self.build_options()?;
+                None
+            };
+            let video = if snapshot.sig()[2][0] != 0 {
+                Some(reader(&self.home.join("video-index.sqlite3"))?)
+            } else {
+                None
+            };
+            self.options = axum::body::Bytes::copy_from_slice(snapshot.options()?);
+            self.photo = photo;
+            self.video = video;
+            self.loaded = false;
+            self.snapshot = Some(snapshot);
         }
-        self.sig = sig;
+        self.loaded |= vectors;
         Ok(())
     }
     pub fn search(&mut self, p: &Value, vector: Option<&[f32]>) -> Result<Value> {
-        self.refresh(vector.is_some())?;
+        let similar = strv(p, "similar");
+        self.refresh(vector.is_some() || !similar.is_empty())?;
+        let view = self
+            .snapshot
+            .as_ref()
+            .context("Index unavailable")?
+            .view()?;
         let q = strv(p, "q").trim();
         let limit = p["limit"].as_u64().unwrap_or(60) as usize;
-        let mut pool: Vec<_> = (0..self.rows.len()).collect();
+        let seed = if similar.is_empty() {
+            None
+        } else {
+            Some(
+                view.find(similar)
+                    .or_else(|| view.find(&similar.to_lowercase()))
+                    .context("Unknown similarity asset")?,
+            )
+        };
+        let stored = seed.map(|i| view.vector(i)).transpose()?;
+        let vector: Option<&[f32; 768]> = match stored.as_ref() {
+            Some(v) => Some(v),
+            None => vector.map(TryInto::try_into).transpose()?,
+        };
         let place = fold(strv(p, "place"));
         let person = strv(p, "person");
         let from = strv(p, "date_from");
         let to = strv(p, "date_to");
         let media = strv(p, "media_type");
         let text = matches!(strv(p, "has_text"), "1" | "true");
+        let mut allowed = vec![true; view.assets.len()];
         if text
             || ![&place, person, from, to, media]
                 .iter()
                 .all(|s| s.is_empty())
         {
-            pool.retain(|&i| {
-                let a = &self.rows[i];
-                (media.is_empty() || a.is_video == (media == "video"))
-                    && (!text || a.is_video && self.frames.text_uuids.contains(&a.uuid))
-                    && a.date_day.as_str() >= from
-                    && (to.is_empty() || a.date_day.as_str() <= to)
-                    && (place.is_empty() || a.place_folded.contains(&place))
-                    && (person.is_empty() || a.persons.iter().any(|s| s == person))
-            })
+            for (a, ok) in view.assets.iter().zip(&mut allowed) {
+                let day = view.string(a.date).get(..10).unwrap_or("");
+                *ok = (media.is_empty() || (a.video != 0) == (media == "video"))
+                    && (!text || a.text != 0)
+                    && day >= from
+                    && (to.is_empty() || day <= to)
+                    && (place.is_empty() || view.string(a.place).contains(&place))
+                    && (person.is_empty()
+                        || view.string(a.people).split('\0').any(|s| s == person));
+            }
         }
+        if let Some(i) = seed {
+            allowed[i] = false;
+        }
+        let mut pool: Vec<_> = (0..allowed.len()).filter(|&i| allowed[i]).collect();
         let total = pool.len();
         if total == 0 || vector.is_none() && q.is_empty() {
-            pool.sort_by(|&i, &j| self.rows[j].date.cmp(&self.rows[i].date));
-            return Ok(
-                json!({"total":total,"results":pool.iter().take(limit).map(|&i|&self.rows[i].public_base).collect::<Vec<_>>()}),
-            );
+            pool.sort_by(|&i, &j| {
+                view.string(view.assets[j].date)
+                    .cmp(view.string(view.assets[i].date))
+            });
+            let results = pool
+                .into_iter()
+                .take(limit)
+                .map(|i| view.data(i))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(json!({"total":total,"results":results}));
         }
-        let db = self.video.as_mut();
-        let fts = move || match db {
-            Some(db) if !q.is_empty() => video_store::hits(db, q),
-            _ => Ok(vec![]),
+        let photo = self.photo.as_mut();
+        let video = self.video.as_mut();
+        let fts = || -> Result<[Vec<Value>; 2]> {
+            if q.is_empty() {
+                return Ok([vec![], vec![]]);
+            }
+            let photos = match photo {
+                Some(db) => ocr::hits(db, q)?,
+                None => view
+                    .legacy_hits(q)
+                    .into_iter()
+                    .map(|i| json!({"uuid":view.string(view.assets[i].uuid)}))
+                    .collect(),
+            };
+            let videos = match video {
+                Some(db) => video_store::hits(db, q)?,
+                None => vec![],
+            };
+            Ok([photos, videos])
         };
-        let ((mut best, frame_scores), text_hits) = if let Some(v) = vector {
-            let photos = &self.matrix;
-            let frames = &self.frames.matrix;
-            rayon::join(
-                || rayon::join(|| scores(photos, v), || scores(frames, v)),
-                fts,
-            )
-        } else {
-            ((vec![0.; self.rows.len()], vec![]), fts())
+        let (mut best, text_hits) = match vector {
+            Some(v) if !q.is_empty() => rayon::join(|| view.score(v, &allowed), fts),
+            Some(v) => (view.score(v, &allowed), Ok([vec![], vec![]])),
+            None => (vec![0.; view.assets.len()], fts()),
         };
-        let mut seen: Vec<Option<(usize, f32)>> = vec![None; self.rows.len()];
-        for (j, s) in frame_scores.into_iter().enumerate() {
-            if let Some(i) = self.frames.rows[j].asset_idx {
-                best[i] = best[i].max(s);
-                if seen[i].is_none_or(|x| s > x.1) {
-                    seen[i] = Some((j, s));
+        let mut seen: Vec<Option<(usize, f32)>> = vec![None; view.assets.len()];
+        if vector.is_some() {
+            for (j, frame) in view.frames.iter().enumerate() {
+                let i = frame.asset as usize;
+                if i >= view.assets.len() {
+                    continue;
+                }
+                let score = best[view.assets.len() + j];
+                best[i] = best[i].max(score);
+                if seen[i].is_none_or(|x| score > x.1) {
+                    seen[i] = Some((j, score));
                 }
             }
         }
-        let allowed =
-            (total != self.rows.len()).then(|| pool.iter().copied().collect::<HashSet<_>>());
+        let text_hits = text_hits?;
+        let visual_only = vector.is_some() && text_hits.iter().all(Vec::is_empty);
         let mut fused = HashMap::new();
         let mut ranks = HashMap::new();
         if vector.is_some() {
             let cmp = |&i: &usize, &j: &usize| best[j].total_cmp(&best[i]).then(i.cmp(&j));
-            let depth = VISUAL_DEPTH.max(limit);
+            let depth = if visual_only {
+                limit
+            } else {
+                VISUAL_DEPTH.max(limit)
+            };
             if pool.len() > depth {
                 pool.select_nth_unstable_by(depth, cmp);
                 pool.truncate(depth)
             }
             pool.sort_unstable_by(cmp);
-            for (r, i) in pool.into_iter().enumerate() {
-                ranks.insert(i, r);
-                fused.insert(i, 1. / (RRF_K + 1 + r) as f64);
+            if !visual_only {
+                for (r, &i) in pool.iter().enumerate() {
+                    ranks.insert(i, r);
+                    fused.insert(i, 1. / (RRF_K + 1 + r) as f64);
+                }
             }
         }
         let mut hits = HashMap::new();
         let phrase = fold(&words(q).join(" "));
-        for h in text_hits? {
-            let Some(&i) = self.ids.get(strv(&h, "uuid")) else {
-                continue;
-            };
-            if allowed.as_ref().is_some_and(|s| !s.contains(&i)) || hits.contains_key(&i) {
-                continue;
+        for group in text_hits {
+            let mut r = 0;
+            let mut unique = HashSet::new();
+            for h in group {
+                let Some(i) = view.find(strv(&h, "uuid")) else {
+                    continue;
+                };
+                if !allowed[i] || !unique.insert(i) {
+                    continue;
+                }
+                if hits.contains_key(&i) && h["kind"].is_null() {
+                    continue;
+                }
+                let weight = if phrase.contains(' ')
+                    && fold(&words(strv(&h, "text")).join(" ")).contains(&phrase)
+                {
+                    PHRASE_WEIGHT
+                } else {
+                    1.
+                };
+                *fused.entry(i).or_default() += weight / (RRF_K + 1 + r) as f64;
+                if !h["kind"].is_null() || !hits.contains_key(&i) {
+                    hits.insert(i, (r, h));
+                }
+                r += 1;
             }
-            let r = hits.len();
-            let weight = if phrase.contains(' ')
-                && fold(&words(strv(&h, "text")).join(" ")).contains(&phrase)
-            {
-                PHRASE_WEIGHT
-            } else {
-                1.
-            };
-            *fused.entry(i).or_default() += weight / (RRF_K + 1 + r) as f64;
-            hits.insert(i, (r, h));
         }
-        let mut order: Vec<_> = fused.keys().copied().collect();
-        order.sort_by(|&i, &j| {
-            fused[&j]
-                .total_cmp(&fused[&i])
-                .then(best[j].total_cmp(&best[i]))
-                .then(i.cmp(&j))
-        });
+        let order = if visual_only {
+            pool
+        } else {
+            let mut order: Vec<_> = fused.keys().copied().collect();
+            order.sort_by(|&i, &j| {
+                fused[&j]
+                    .total_cmp(&fused[&i])
+                    .then(best[j].total_cmp(&best[i]))
+                    .then(i.cmp(&j))
+            });
+            order
+        };
         let mut results = vec![];
         for i in order.into_iter().take(limit) {
-            let mut a = self.rows[i].public_base.clone();
+            let mut a = view.data(i)?;
             a["score"] = json!(vector.map(|_| best[i]));
-            if self.rows[i].is_video {
+            if view.assets[i].video != 0 {
                 let mut moments = vec![];
                 if let Some((j, s)) = seen[i] {
-                    let video_store::Frame {
-                        id,
-                        uuid: u,
-                        time: t,
-                        ..
-                    } = &self.frames.rows[j];
+                    let frame = &view.frames[j];
+                    let (id, t, u) = (frame.id, &frame.time, view.string(view.assets[i].uuid));
                     moments.push(json!({"kind":"seen","time":round(*t,100.),"time_label":label(*t),"score":round(s as f64,10000.),"frame_id":id,"frame_url":format!("/api/assets/{u}/frames/{id}")}))
                 }
-                if let Some((r, h)) = hits.get(&i) {
+                if let Some((r, h)) = hits.get(&i)
+                    && h["start"].is_number()
+                {
                     let m = json!({"kind":h["kind"],"time":round(h["start"].as_f64().unwrap(),100.),"time_label":h["time_label"],"frame_id":h["frame_id"],"frame_url":h["frame_url"],"snippet":snippet(strv(h,"text"),q)});
                     moments.insert(
                         if moments.is_empty() || r <= ranks.get(&i).unwrap_or(&fused.len()) {
@@ -564,6 +532,15 @@ impl Store {
                     )
                 }
                 add_moments(&mut a, moments)
+            } else if let Some((_, h)) = hits.get(&i)
+                && h["kind"] == "on_screen"
+            {
+                add_moments(
+                    &mut a,
+                    vec![
+                        json!({"kind":"on_screen","time":null,"time_label":null,"snippet":snippet(strv(h,"text"),q)}),
+                    ],
+                );
             }
             results.push(a)
         }

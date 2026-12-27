@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.Anneo22/findstill",
+  "name": "io.github.ABCastor/findstill",
   "title": "Findstill",
-  "description": "Local Apple Photos search by picture, speech, and on-screen video text on macOS.",
-  "websiteUrl": "https://github.com/Anneo22/findstill",
+  "description": "Local Apple Photos search by picture, photo OCR, speech, and on-screen video text on macOS.",
+  "websiteUrl": "https://abcastor.com/works/findstill/",
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/Anneo22/findstill/main/docs/findstill-icon-512.png",
+      "src": "https://raw.githubusercontent.com/ABCastor/findstill/main/docs/findstill-icon-512.png",
       "mimeType": "image/png",
       "sizes": [
         "512x512"
@@ -14,16 +14,16 @@
     }
   ],
   "repository": {
-    "url": "https://github.com/Anneo22/findstill",
+    "url": "https://github.com/ABCastor/findstill",
     "source": "github"
   },
-  "version": "1.1.0",
+  "version": "2.0.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "findstill",
-      "version": "1.1.0",
+      "version": "2.0.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

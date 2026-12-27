@@ -1,4 +1,4 @@
-"""Reject personal home paths and email addresses in product source."""
+"""Reject personal home paths, email addresses, and internal project names in product source."""
 from pathlib import Path
 import re
 import sys
@@ -14,6 +14,7 @@ scan_exts = {
 patterns = (
     re.compile(r"/(?:Users|home)/[A-Za-z0-9_.-]+/"),
     re.compile(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    re.compile(r"\bnotabo\b", re.IGNORECASE),
 )
 
 failed = []

@@ -1,47 +1,96 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "findstill",
-  "version": "1.1.0",
-  "description": "Search your local Apple Photos library by visual description, speech, or on-screen video text.",
+  "version": "2.0.0",
+  "description": "Search your local Apple Photos library by describing a picture, finding visually similar shots, reading text in photos, or searching words said or shown on screen inside videos.",
   "author": {
-    "name": "Anneo22",
-    "url": "https://github.com/Anneo22"
+    "name": "Castor",
+    "url": "https://abcastor.com"
   },
-  "homepage": "https://github.com/Anneo22/findstill",
-  "repository": "https://github.com/Anneo22/findstill",
+  "homepage": "https://abcastor.com/works/findstill/",
+  "repository": "https://github.com/ABCastor/findstill",
   "license": "Apache-2.0",
   "keywords": [
     "apple-photos",
     "photos",
     "video-search",
     "semantic-search",
+    "ocr",
     "macos",
     "local-first"
   ],
   "extensions": {
     "com.openai": {
+      "requires_local_executor": true,
       "interface": {
         "displayName": "Findstill",
         "shortDescription": "Search local Apple Photos and video moments",
-        "longDescription": "Findstill searches your local Apple Photos library on macOS by describing what a picture shows, or by words spoken or written on screen inside videos. Narrow results by person, place, date range and media type, read full timestamped video transcripts, and open any match directly in Apple Photos.",
-        "developerName": "Anneo22",
+        "longDescription": "Findstill searches your local Apple Photos library on Apple Silicon Macs by describing what a picture shows, finding visually similar shots, matching text printed inside photos, or searching words spoken or shown on screen inside videos.\n\nNarrow matches by people, places, dates, or media type, read full timestamped video transcripts, and open any photo or video straight in Apple Photos. Everything stays on your Mac: Photos.sqlite is opened read-only and no photos leave your computer.\n\nWho it is for: macOS users on Apple Silicon who want fast visual, OCR, and in-video search inside Apple Photos from ChatGPT Desktop or Codex. Limits: runs locally on macOS 14+ Apple Silicon only (macOS 26+ for on-device video speech transcription); Apple Photos cannot jump straight to a timestamp, so Findstill shows the exact time to scrub to.",
+        "developerName": "Castor",
         "category": "Productivity",
         "capabilities": [
           "Visual photo search on device with SigLIP2",
-          "In-video search by frame, speech and on-screen text",
-          "Full timestamped video transcript lookup",
+          "Find visually similar photos and video frames",
+          "Search text inside photos and video frames with Apple Vision OCR",
+          "Search spoken words inside videos with Apple SpeechAnalyzer",
+          "Read complete timestamped video transcripts",
           "Filter by people, places, dates and media type",
-          "Open exact items in Apple Photos"
+          "Open exact matches in Apple Photos"
         ],
-        "websiteURL": "https://github.com/Anneo22/findstill",
-        "supportURL": "https://github.com/Anneo22/findstill/issues",
+        "websiteURL": "https://abcastor.com/works/findstill/",
+        "supportURL": "https://github.com/ABCastor/findstill/issues",
+        "privacyPolicyURL": "https://abcastor.com/works/findstill/",
+        "termsOfServiceURL": "https://github.com/ABCastor/findstill/blob/main/LICENSE",
         "defaultPrompt": [
-          "Find photos of a bicycle near the beach",
-          "Search my videos for where someone said departure time",
-          "Show photos from Lisbon with Elena in 2025"
+          "Find photos of a red bicycle near the sea",
+          "Search my videos for where someone said golden retriever",
+          "Show photos from Milan with Elena in 2025"
         ],
         "composerIcon": "./assets/icon.png",
         "logo": "./assets/logo.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Find photos by visual description",
+              "prompt": "Find photos of a red bicycle near the sea",
+              "tools_triggered": "search_photos",
+              "expected_behavior": "Searches the local Apple Photos index and returns ranked visual matches with inline previews, dates, places and UUIDs."
+            },
+            {
+              "description": "Find a spoken moment inside a video",
+              "prompt": "Search my videos for where someone said golden retriever",
+              "tools_triggered": "search_photos",
+              "expected_behavior": "Returns the matching video with the spoken transcript snippet, exact timestamp to scrub to, and the frame at that moment."
+            },
+            {
+              "description": "Read a video's complete timestamped transcript",
+              "prompt": "Show me the full transcript of that video",
+              "tools_triggered": "get_transcript",
+              "expected_behavior": "Returns the video's complete timestamped spoken and on-screen text segments."
+            },
+            {
+              "description": "Find visually similar photos",
+              "prompt": "Find other photos that look visually similar to this one",
+              "tools_triggered": "find_similar_photos",
+              "expected_behavior": "Returns visually similar photos and video frames ranked by SigLIP2 similarity."
+            },
+            {
+              "description": "Open a chosen photo in Apple Photos",
+              "prompt": "Open the first photo in Apple Photos",
+              "tools_triggered": "open_in_photos",
+              "expected_behavior": "Opens and highlights the exact item in Apple Photos on the user's Mac."
+            }
+          ],
+          "negative": [
+            {
+              "description": "General web question unrelated to the user's local photo library",
+              "prompt": "What is the capital of Portugal?",
+              "expected_behavior": "Answers directly without calling Findstill."
+            }
+          ]
+        }
       }
     }
   }

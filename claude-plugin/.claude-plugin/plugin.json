@@ -1,20 +1,21 @@
 {
   "name": "findstill",
-  "version": "1.1.0",
-  "description": "Search your local Apple Photos library by describing a picture, or by words said or shown on screen inside videos, with an inline photo gallery.",
+  "version": "2.0.0",
+  "description": "Search your local Apple Photos library by describing a picture, finding visually similar shots, reading text in photos, or searching words said or shown on screen inside videos, with an inline photo gallery.",
   "author": {
-    "name": "Anneo22",
-    "url": "https://github.com/Anneo22"
+    "name": "Castor",
+    "url": "https://abcastor.com"
   },
-  "homepage": "https://github.com/Anneo22/findstill",
-  "repository": "https://github.com/Anneo22/findstill/tree/main/claude-plugin",
+  "homepage": "https://abcastor.com/works/findstill/",
+  "repository": "https://github.com/ABCastor/findstill/tree/main/claude-plugin",
   "license": "Apache-2.0",
-  "support": "https://github.com/Anneo22/findstill/issues",
+  "support": "https://github.com/ABCastor/findstill/issues",
   "keywords": [
     "apple-photos",
     "photos",
     "video-search",
     "semantic-search",
+    "ocr",
     "siglip2",
     "macos",
     "local-first"
